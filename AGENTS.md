@@ -85,13 +85,14 @@ This platform manages scientific software artifacts and publication metadata. Th
 
 ## Testing Expectations
 
-- Add or update tests for behavior changes, bug fixes, and nontrivial logic
-- Prefer targeted test execution during development
+- Run the relevant existing tests first. Add or extend a test when you can name a failure the suite would miss and explain why it matters. Prefer extending an existing test.
+- Assert observable outcomes and invariants. For example, retrying publication must preserve the release's DOI. Derive expected results independently of the implementation. Use mocks at dependency boundaries and keep the behavior under test real. An assertion that merely repeats a mock's setup adds no coverage.
+- For behavior changes, manually exercise the affected workflow end to end through its normal entry point. Try the expected path and relevant edge or failure cases. Verify the final outcome, including any changes to stored data or other side effects.
+- Keep a small automated end-to-end suite to catch regressions in representative workflows. Add a case to that suite when it exercises a new common or critical path, or closes a specific coverage gap.
 - Use repository-standard containerized commands for running tests and tooling
 - Run targeted Django tests with `make test TEST_ARGS=<dotted.test.path>` and the full suite with `make test`.
 - Let Django create, migrate, and tear down its own test databases. Test setup must leave the development database untouched.
 - If `make test` fails in WSL with Docker daemon or credential-helper errors, prompt the user to start Docker Desktop for Windows and confirm before retrying
-- Do not change existing behavior without updating or adding tests
 
 ## Commit conventions
 
