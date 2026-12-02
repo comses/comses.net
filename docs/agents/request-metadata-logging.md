@@ -222,8 +222,7 @@ before activating writers and again after a controlled staging rotation.
    Require syntax, duplicate header, uWSGI forwarding and reopen success. Validate
    the Python WatchedFileHandler rename/create test with the server image as part
    of the targeted suite **on disposable database/storage only**:
-   `make test TEST_ARGS=core.tests.test_request_logging`. That command resets its
-   database; do not run it with the staging database or durable state paths.
+   `make test TEST_ARGS=core.tests.test_request_logging`.
    Independently verify the installed Python handler on the staging log mount
    before activating metadata (uses only temporary synthetic files, no database):
 

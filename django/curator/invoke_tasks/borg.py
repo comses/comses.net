@@ -307,6 +307,8 @@ def _restore_database(ctx, working_directory, target_database):
         force=True,
         migrate=False,
     )
+    # A new manage.py process cannot see Django's in-process test database names.
+    ctx.run("/code/manage.py migrate", env={"DB_NAME": settings.DATABASES[target_database]["NAME"]})
 
 
 def _extract(ctx, repo, archive, paths=None):
@@ -347,7 +349,6 @@ def _restore(ctx, repo, archive, working_directory, target_database):
                 working_directory=working_directory,
                 target_database=target_database,
             )
-            ctx.run("/code/manage.py migrate")
             _restore_files(working_directory)
 
 
@@ -381,7 +382,6 @@ def restore_database(ctx, repo=settings.BORG_ROOT, archive=None, target_database
                     working_directory=working_directory,
                     target_database=target_database,
                 )
-                ctx.run("/code/manage.py migrate")
 
 
 @task()
