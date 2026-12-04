@@ -94,6 +94,7 @@ def role_reviews(user, role):
         PeerReview.objects.with_progress()
         .for_role(user, role)
         .select_related("codebase_release__codebase", "submitter__user")
+        .prefetch_related("codebase_release__programming_languages")
     )
     if role == "reviewer":
         own = (

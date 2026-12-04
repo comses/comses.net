@@ -79,9 +79,23 @@
                 <span class="text-truncate">{{ review.title }}</span>
                 <span class="badge bg-gray">v{{ review.version }}</span>
               </span>
-              <span class="review-list-meta text-truncate">{{
-                role === "author" ? "" : review.authorName
-              }}</span>
+              <span class="review-list-meta">
+                <span v-if="role !== 'author'" class="review-list-author text-truncate">{{
+                  review.authorName
+                }}</span>
+                <span
+                  v-if="review.programmingLanguages.length"
+                  class="review-list-languages"
+                  :title="review.programmingLanguages.join(', ')"
+                >
+                  <span
+                    v-for="language in review.programmingLanguages"
+                    :key="language"
+                    class="review-language"
+                    >{{ language }}</span
+                  >
+                </span>
+              </span>
               <span class="review-list-status"><ReviewStatusBadge :review="review" /></span>
               <span
                 class="review-list-age"

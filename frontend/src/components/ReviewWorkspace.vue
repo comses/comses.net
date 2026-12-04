@@ -54,6 +54,14 @@
             workspace.review.authorName
           }}</a></span
         >
+        <span v-if="workspace.review.programmingLanguages.length" class="d-flex flex-wrap gap-1">
+          <span
+            v-for="language in workspace.review.programmingLanguages"
+            :key="language"
+            class="review-language"
+            >{{ language }}</span
+          >
+        </span>
       </div>
 
       <ReviewInvitations
