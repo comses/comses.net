@@ -252,7 +252,7 @@ class PeerReviewFilterForm(forms.Form):
         return self.cleaned_data["role"] or "editor"
 
     def clean_queue(self):
-        return self.cleaned_data["queue"] or "attention"
+        return self.cleaned_data["queue"] or "open"
 
     def clean_order_by(self):
         return self.ORDERINGS[self.cleaned_data["order_by"] or "waiting"]

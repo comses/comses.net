@@ -40,22 +40,24 @@
           <span v-if="queueCounts" class="review-queue-count">{{ queueCounts[option.key] }}</span>
         </button>
       </div>
-      <label class="review-sort">
-        <i class="fas fa-sort-amount-down" aria-hidden="true"></i>
-        <span class="visually-hidden">Sort by</span>
-        <select
-          class="form-select form-select-sm"
-          :value="orderBy"
-          @change="setOrder(($event.target as HTMLSelectElement).value)"
-        >
-          <option v-for="option in orders" :key="option.value" :value="option.value">
-            {{ option.label }}
-          </option>
-        </select>
-      </label>
     </div>
     <div class="review-list-body">
       <section class="review-list-pane" aria-label="Reviews">
+        <div class="review-list-sortbar">
+          <label class="review-sort">
+            <i class="fas fa-sort-amount-down" aria-hidden="true"></i>
+            <span class="visually-hidden">Sort by</span>
+            <select
+              class="form-select form-select-sm"
+              :value="orderBy"
+              @change="setOrder(($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="option in orders" :key="option.value" :value="option.value">
+                {{ option.label }}
+              </option>
+            </select>
+          </label>
+        </div>
         <div v-if="error" class="alert alert-danger m-3" role="alert">
           Couldn't load reviews.
           <button class="btn btn-link p-0 align-baseline" @click="refreshList">Try again</button>
@@ -71,6 +73,9 @@
               @click="selectReview(review.slug)"
             >
               <span class="review-list-title">
+                <span v-if="review.needsAction" class="review-attention-dot" title="Waiting on you"
+                  ><span class="visually-hidden">Waiting on you:</span></span
+                >
                 <span class="text-truncate">{{ review.title }}</span>
                 <span class="badge bg-gray">v{{ review.version }}</span>
               </span>
@@ -163,20 +168,30 @@ import { daysSince, formatDate } from "@/util";
 const props = defineProps<{ role: ReviewRole; joinProfileId?: number }>();
 const joined = ref(false);
 
-const queues = [
-  { value: "attention", key: "attention", label: "Needs attention" },
-  { value: "in_progress", key: "inProgress", label: "In progress" },
+const finished = [
   { value: "completed", key: "completed", label: "Completed" },
   { value: "closed", key: "closed", label: "Closed" },
   { value: "all", key: "all", label: "All" },
 ] as const;
+// editors also split open reviews by whose turn it is; authors and reviewers have few, mostly waiting on others
+const queues =
+  props.role === "editor"
+    ? ([
+        { value: "open", key: "open", label: "Open" },
+        { value: "attention", key: "attention", label: "Needs attention" },
+        { value: "in_progress", key: "inProgress", label: "In progress" },
+        ...finished,
+      ] as const)
+    : ([{ value: "open", key: "open", label: "Open" }, ...finished] as const);
+// everyone starts on their open reviews, with those waiting on them first
+const defaultQueue = "open";
 const orders = [
   { value: "waiting", label: "Waiting longest" },
   { value: "recent", label: "Recent activity" },
   { value: "title", label: "Title" },
 ];
 const api = useReviewWorkspaceAPI();
-const queue = ref("attention");
+const queue = ref<string>(defaultQueue);
 const query = ref("");
 const searchText = ref("");
 const page = ref(1);
@@ -199,6 +214,7 @@ const wide = computed(() => widened.value ?? !selectedSlug.value);
 const emptyText = computed(() => {
   if (query.value) return "No reviews match your search.";
   if (queue.value === "attention") return "Nothing needs your attention.";
+  if (queue.value === "open") return "No open reviews.";
   return "Nothing here right now.";
 });
 
@@ -207,7 +223,7 @@ function pick(value: string | null, options: readonly { value: string }[], fallb
 }
 function readUrl() {
   const params = new URLSearchParams(window.location.search);
-  queue.value = pick(params.get("queue"), queues, "attention");
+  queue.value = pick(params.get("queue"), queues, defaultQueue);
   orderBy.value = pick(params.get("order_by"), orders, "waiting");
   query.value = params.get("query") || "";
   searchText.value = query.value;

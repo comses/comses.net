@@ -1347,6 +1347,27 @@ class PeerReviewRoleVisibilityTestCase(ReviewSetup, TestCase):
         name = self.reviewer.member_profile.user.username
         self.assertEqual(self.client.get(url, {**params, "query": name}).json()["count"], 0)
 
+    def test_authors_open_reviews_start_with_those_waiting_on_them(self):
+        def review(**fields):
+            release = self.codebase_factory.create().create_release(initialize=False)
+            return PeerReview.objects.create(
+                codebase_release=release, submitter=self.submitter.member_profile, **fields
+            )
+
+        waiting_on_reviewers = review(status=ReviewStatus.AWAITING_REVIEWER_FEEDBACK)
+        waiting_on_author = review(status=ReviewStatus.AWAITING_AUTHOR_CHANGES)
+        finished = [review(status=ReviewStatus.COMPLETE), review(closed=True)]
+        self.client.force_login(self.submitter)
+        data = self.client.get(reverse("library:peer-review-dashboard-data"), {"role": "author"}).json()
+        slugs = [item["slug"] for item in data["results"]]
+        # the newer review waiting on the author comes before the older one waiting on reviewers
+        self.assertLess(slugs.index(str(waiting_on_author.slug)), slugs.index(str(waiting_on_reviewers.slug)))
+        flags = [item["needsAction"] for item in data["results"]]
+        self.assertEqual(flags, sorted(flags, reverse=True))
+        for item in finished:
+            self.assertNotIn(str(item.slug), slugs)
+        self.assertEqual(data["count"], data["queueCounts"]["open"])
+
     def test_people_without_a_part_see_nothing(self):
         for role in ("reviewer", "author"):
             self.assertEqual(self.workspace(self.outsider, role).status_code, 404)
