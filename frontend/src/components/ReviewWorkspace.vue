@@ -31,7 +31,20 @@
             :closed="workspace.review.closed"
             @updated="updated"
           />
+          <ConfirmButton
+            v-if="role === 'author' && workspace.canWithdraw"
+            confirm-label="Yes, withdraw"
+            confirm-variant="btn-danger"
+            small
+            :disabled="withdrawing"
+            @confirm="withdrawRequest"
+          >
+            <i class="fas fa-times me-1" aria-hidden="true"></i>Withdraw request
+          </ConfirmButton>
         </div>
+        <p v-if="withdrawError" class="small text-danger w-100 mb-2" role="alert">
+          {{ withdrawError }}
+        </p>
       </div>
       <div class="review-workspace-meta">
         <ReviewStatusBadge :review="workspace.review" />
@@ -155,6 +168,7 @@ import ReviewReply from "@/components/ReviewReply.vue";
 import ReviewStatusBadge from "@/components/ReviewStatusBadge.vue";
 import ReviewThread from "@/components/ReviewThread.vue";
 import {
+  errorText,
   useReviewWorkspaceAPI,
   type ReviewRole,
   type ReviewWorkspaceResponse,
@@ -162,7 +176,7 @@ import {
 
 const props = defineProps<{ reviewId: string; role: ReviewRole }>();
 const emit = defineEmits<{ changed: []; "dirty-change": [dirty: boolean] }>();
-const { retrieve } = useReviewWorkspaceAPI();
+const { retrieve, withdraw } = useReviewWorkspaceAPI();
 const workspace = ref<ReviewWorkspaceResponse | null>(null);
 const loading = ref(true);
 // missing, or not part of this role's reviews
@@ -213,6 +227,24 @@ async function load() {
     // keeps showing what was loaded before
   } finally {
     if (id === requestId) loading.value = false;
+  }
+}
+
+const withdrawing = ref(false);
+const withdrawError = ref("");
+
+async function withdrawRequest() {
+  withdrawing.value = true;
+  withdrawError.value = "";
+  try {
+    const response = await withdraw(props.reviewId);
+    if (response.status >= 400) throw new Error(errorText(response.data, ""));
+    updated(response.data);
+  } catch (err) {
+    withdrawError.value =
+      err instanceof Error && err.message ? err.message : "Couldn't withdraw the request.";
+  } finally {
+    withdrawing.value = false;
   }
 }
 

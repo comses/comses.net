@@ -14,7 +14,7 @@
       ref="confirmButton"
       type="button"
       class="btn"
-      :class="[danger ? 'btn-danger' : 'btn-primary', { 'btn-sm': small }]"
+      :class="[confirmVariant, { 'btn-sm': small }]"
       :title="title"
       :disabled="disabled"
       @click="confirm"
@@ -49,11 +49,11 @@ withDefaults(
     confirmLabel: string;
     variant?: string;
     title?: string;
-    danger?: boolean;
+    confirmVariant?: string;
     small?: boolean;
     disabled?: boolean;
   }>(),
-  { variant: "btn-outline-gray" }
+  { variant: "btn-outline-gray", confirmVariant: "btn-primary" }
 );
 const emit = defineEmits<{ confirm: [] }>();
 

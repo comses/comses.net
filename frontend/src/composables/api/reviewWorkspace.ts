@@ -144,6 +144,7 @@ export interface ReviewWorkspaceResponse {
   events: ThreadEvent[];
   feedback: WorkspaceFeedback[];
   canClose?: boolean;
+  canWithdraw?: boolean;
   invitation?: OwnInvitation;
   // the review criteria, as html
   guidelines?: string;
@@ -183,6 +184,7 @@ export function useReviewWorkspaceAPI() {
     retrieve: (slug: string, role: ReviewRole) => get(searchUrl({ role }, workspaceUrl(slug))),
     decide: (slug: string, payload: ReviewDecision) =>
       post(workspaceUrl(slug, "decision"), payload),
+    withdraw: (slug: string) => post(workspaceUrl(slug, "withdraw"), {}),
     reply: (slug: string, accepted: boolean) => post(workspaceUrl(slug, "reply"), { accepted }),
     saveFeedback: (
       slug: string,

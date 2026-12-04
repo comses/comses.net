@@ -75,6 +75,11 @@ urlpatterns = [
         name="peer-review-workspace-decision",
     ),
     path(
+        "reviews/<uuid:slug>/workspace/withdraw/",
+        views.peer_review_workspace_withdraw,
+        name="peer-review-workspace-withdraw",
+    ),
+    path(
         "reviews/<uuid:slug>/workspace/reply/",
         views.peer_review_workspace_reply,
         name="peer-review-workspace-reply",
@@ -95,15 +100,12 @@ urlpatterns = [
         name="peer-reviewer-dashboard",
     ),
     path(
-        "reviews/<uuid:slug>/editor/",
-        views.PeerReviewEditorView.as_view(),
+        "reviews/<uuid:slug>/",
+        views.PeerReviewRedirectView.as_view(),
         name="peer-review-detail",
     ),
-    path(
-        "reviews/<uuid:slug>/change-closed/",
-        views.PeerReviewChangeClosedView.as_view(),
-        name="peer-review-change-closed",
-    ),
+    # older emails link here
+    path("reviews/<uuid:slug>/editor/", views.PeerReviewRedirectView.as_view()),
     # emailed links, which open the review in the hub
     path(
         "invitation/<uuid:slug>/",

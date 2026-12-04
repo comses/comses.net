@@ -6,7 +6,7 @@
       </button>
       <ConfirmButton
         confirm-label="Yes, deactivate"
-        danger
+        confirm-variant="btn-danger"
         small
         title="Hides them from invitation searches"
         :disabled="pending"

@@ -14,7 +14,6 @@ from django.http import (
     HttpResponse,
     Http404,
     HttpResponseRedirect,
-    HttpResponseBadRequest,
 )
 from django.shortcuts import get_object_or_404, redirect
 from django.urls import resolve, reverse
@@ -26,7 +25,6 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.cache import never_cache
 from django.views.generic import FormView, TemplateView
 from django.views.generic.base import RedirectView
-from django.views.generic.detail import DetailView
 from ipware import get_client_ip
 from rest_framework import (
     viewsets,
@@ -125,6 +123,7 @@ from .review_hub import (
     VIEWS as REVIEW_HUB_VIEWS,
     hub_url,
     review_counts,
+    review_role,
     review_workspace,
     role_reviews,
     search_reviews,
@@ -191,14 +190,23 @@ class ReviewHubView(LoginRequiredMixin, TemplateView):
         return "assigned"
 
 
-class PeerReviewEditorView(PermissionRequiredMixin, DetailView):
-    context_object_name = "review"
-    model = PeerReview
-    permission_required = "library.change_peerreview"
-    slug_field = "slug"
+def release_page_context(release, user):
+    context = add_user_retrieve_perms(release, {"release": release}, user)
+    # a link to the review for anyone taking part in it, closed or not
+    review = getattr(release, "review", None)
+    context["review_url"] = review.get_absolute_url() if review and review_role(review, user) else None
+    return context
 
-    def get(self, request, *args, **kwargs):
-        return redirect(hub_url(self.get_object(), "editor"))
+
+class PeerReviewRedirectView(LoginRequiredMixin, RedirectView):
+    """A review's own link opens it in the hub, in the role the user takes part in it as"""
+
+    def get_redirect_url(self, slug):
+        review = get_object_or_404(PeerReview, slug=slug)
+        role = review_role(review, self.request.user)
+        if role is None:
+            raise Http404
+        return hub_url(review, role)
 
 
 class PeerReviewInvitationRedirectView(LoginRequiredMixin, RedirectView):
@@ -214,40 +222,6 @@ class PeerReviewInvitationRedirectView(LoginRequiredMixin, RedirectView):
         if user.has_perm("library.change_peerreview"):
             return hub_url(invitation.review, "editor")
         raise Http404
-
-
-class PeerReviewChangeClosedView(PermissionRequiredMixin, DetailView):
-    context_object_name = "review"
-    model = PeerReview
-    permission_required = "library.change_peerreview"
-    slug_field = "slug"
-
-    def has_permission(self):
-        has_base_permission = super().has_permission()
-        if has_base_permission:
-            return True
-        obj = self.get_object()
-        return obj.submitter.user == self.request.user
-
-    def post(self, request, *args, **kwargs):
-        review = self.get_object()
-        form = PeerReviewClosedActionForm(request.POST)
-        if not form.is_valid():
-            return HttpResponseBadRequest("Invalid action")
-        action = form.cleaned_data["action"]
-        as_editor = super().has_permission()
-        try:
-            if action == "close":
-                review.close(request.user.member_profile, as_editor=as_editor)
-            else:
-                review.reopen(request.user.member_profile, as_editor=as_editor)
-        except ValidationError as exc:
-            return HttpResponseBadRequest(str(exc.detail[0]))
-        messages.success(
-            request,
-            (f"Review successfully {action}{'d' if action == 'close' else 'ed'}"),
-        )
-        return redirect(request.META.get("HTTP_REFERER") or review.get_absolute_url())
 
 
 class ChangePeerReviewPermission(permissions.BasePermission):
@@ -337,6 +311,15 @@ def peer_review_workspace_decision(request, slug):
         form = PeerReviewerFeedbackEditorForm(data=request.data, instance=feedback, editor=editor)
         return save_for_workspace(form, request, slug, "editor")
     return workspace_response(request, slug, "editor")
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def peer_review_workspace_withdraw(request, slug):
+    """The author withdraws their request, before anyone has reviewed it"""
+    review = get_role_review(request, slug, "author")
+    review.close(request.user.member_profile)
+    return workspace_response(request, slug, "author")
 
 
 @api_view(["POST"])
@@ -1120,9 +1103,7 @@ class CodebaseReleaseShareViewSet(
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
         if request.accepted_renderer.format == "html":
-            perms = {}
-            add_user_retrieve_perms(instance, perms, request.user)
-            return Response({"release": instance, **perms})
+            return Response(release_page_context(instance, request.user))
         serializer = self.get_serializer(instance)
         return Response(serializer.data)
 
@@ -1199,9 +1180,7 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
         if request.accepted_renderer.format == "html":
-            perms = {}
-            add_user_retrieve_perms(instance, perms, request.user)
-            return Response({"release": instance, **perms})
+            return Response(release_page_context(instance, request.user))
         serializer = self.get_serializer(instance)
         data = add_user_retrieve_perms(instance, serializer.data, request.user)
         return Response(data)
