@@ -26,6 +26,7 @@ export interface ReviewSummary {
   version: string;
   authorName: string;
   authorUrl: string;
+  programmingLanguages: string[];
   modelUrl: string;
   // the release editor, for authors
   editUrl: string;

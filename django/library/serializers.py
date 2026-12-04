@@ -837,6 +837,9 @@ class PeerReviewSummarySerializer(serializers.Serializer):
     version = serializers.CharField(source="codebase_release.version_number")
     author_name = serializers.CharField(source="submitter.name")
     author_url = serializers.CharField(source="submitter.profile_url")
+    programming_languages = serializers.SlugRelatedField(
+        source="codebase_release.programming_languages", slug_field="name", many=True, read_only=True
+    )
     status = serializers.CharField()
     closed = serializers.BooleanField()
     date_created = serializers.DateTimeField()
