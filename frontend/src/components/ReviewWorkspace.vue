@@ -18,12 +18,12 @@
         </h2>
         <div class="d-flex flex-shrink-0 gap-2 align-items-center mb-2">
           <a
+            v-if="workspace.review.downloadUrl"
             class="btn btn-sm btn-primary"
-            :href="workspace.review.modelUrl"
-            target="_blank"
-            rel="noopener"
+            :href="workspace.review.downloadUrl"
+            rel="nofollow"
           >
-            View model <i class="fas fa-external-link-alt ms-1" aria-hidden="true"></i>
+            <i class="fas fa-download me-1" aria-hidden="true"></i> Download for review
           </a>
           <ReviewClosure
             v-if="role === 'editor' && workspace.canClose"
@@ -154,11 +154,36 @@
         <a class="btn btn-primary" :href="workspace.review.editUrl">Revise release</a>
       </div>
     </section>
+    <section
+      v-else-if="role === 'author' && workspace.review.status === 'complete'"
+      class="review-composer"
+      aria-labelledby="certified-heading"
+    >
+      <header>
+        <h3 id="certified-heading">
+          <i class="fas fa-certificate me-2" aria-hidden="true"></i>Passed peer review
+        </h3>
+      </header>
+      <div v-if="workspace.review.publishUrl" class="p-3 d-flex flex-wrap align-items-center gap-3">
+        <p class="mb-0 flex-grow-1">
+          Your release is still unpublished. Publish it to make it public and receive a DOI.
+        </p>
+        <a class="btn btn-primary" :href="workspace.review.publishUrl">Publish release</a>
+      </div>
+      <div
+        v-else-if="workspace.review.published"
+        class="p-3 d-flex flex-wrap align-items-center gap-3"
+      >
+        <p class="mb-0 flex-grow-1">Your release is published.</p>
+        <a class="btn btn-outline-primary" :href="workspace.review.modelUrl">View release</a>
+      </div>
+    </section>
   </article>
 </template>
 
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import ConfirmButton from "@/components/ConfirmButton.vue";
 import ReviewAvatar from "@/components/ReviewAvatar.vue";
 import ReviewClosure from "@/components/ReviewClosure.vue";
 import ReviewDecision from "@/components/ReviewDecision.vue";

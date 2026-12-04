@@ -29,6 +29,10 @@ export interface ReviewSummary {
   modelUrl: string;
   // the release editor, for authors
   editUrl: string;
+  publishUrl: string;
+  published: boolean;
+  // the review archive, until the release is published
+  downloadUrl: string;
   status:
     | "awaiting_reviewer_feedback"
     | "awaiting_editor_feedback"
