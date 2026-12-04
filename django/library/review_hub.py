@@ -59,6 +59,19 @@ def hub_url(review, role):
     return f"{reverse('library:peer-review-dashboard')}?{query}"
 
 
+def review_role(review, user):
+    """The role the user takes part in the review as, preferring their own model over reviewing or editing"""
+    if not user.is_authenticated:
+        return None
+    if PeerReview.objects.filter(pk=review.pk).submitted_by(user).exists():
+        return "author"
+    if review.invitation_set.filter(reviewer__member_profile__user=user).exists():
+        return "reviewer"
+    if user.has_perm("library.change_peerreview"):
+        return "editor"
+    return None
+
+
 def review_counts(user):
     """Counts of reviews waiting on the user, keyed by tab"""
     is_editor = user.has_perm("library.change_peerreview")
@@ -202,6 +215,8 @@ def review_workspace(review, role, request):
     }
     if role == "editor":
         data["can_close"] = review.is_closable
+    if role == "author":
+        data["can_withdraw"] = not review.closed and review.is_cancellable
     if role == "reviewer":
         data["invitation"] = _own_invitation(own, review)
         data["guidelines"] = render_sanitized_markdown(

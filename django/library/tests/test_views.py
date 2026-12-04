@@ -366,12 +366,8 @@ class CodebaseReleaseViewSetTestCase(BaseViewSetTestCase):
         release_count = self.codebase.releases.count()
         version_number = source_release.version_number
 
-        response = self.client.post(
-            closed_review.get_change_closed_url(),
-            {"action": "close"},
-            HTTP_REFERER=source_release.get_absolute_url(),
-        )
-        self.assertEqual(response.status_code, 302)
+        response = self.client.post(reverse("library:peer-review-workspace-withdraw", kwargs={"slug": closed_review.slug}))
+        self.assertEqual(response.status_code, 200)
 
         response = self.client.post(request_url, HTTP_ACCEPT="application/json")
         self.assertEqual(response.status_code, 200)
@@ -486,8 +482,6 @@ class CodebaseReleaseViewSetTestCase(BaseViewSetTestCase):
         release_count = self.codebase.releases.count()
         response = self.client.post(release.get_request_peer_review_url(), HTTP_ACCEPT="application/json")
         self.assertEqual(response.status_code, 400)
-        response = self.client.post(review.get_change_closed_url(), {"action": "reopen"})
-        self.assertEqual(response.status_code, 400)
         review.refresh_from_db()
         release.refresh_from_db()
         self.assertTrue(review.closed)
@@ -496,26 +490,22 @@ class CodebaseReleaseViewSetTestCase(BaseViewSetTestCase):
         self.assertEqual(review.event_set.count(), 0)
         notify.assert_not_called()
 
-    def test_direct_reopen_rejects_another_active_review(self):
-        self.login(self.submitter, self.user_factory.password)
+    def reopen_as_editor(self, review):
+        editor = self.user_factory.create(username="editor", is_superuser=True)
+        self.client.force_login(editor)
+        url = reverse("library:peer-review-workspace-decision", kwargs={"slug": review.slug})
+        return self.client.post(url, {"action": "reopen"})
+
+    def test_editor_reopen_rejects_another_active_review(self):
         first = ReleaseSetup.setUpPublishableDraftRelease(self.codebase)
         closed_review = PeerReview.objects.create(
             codebase_release=first, submitter=self.submitter.member_profile, closed=True
         )
         second = ReleaseSetup.setUpPublishableDraftRelease(self.codebase)
         PeerReview.objects.create(codebase_release=second, submitter=self.submitter.member_profile)
-        response = self.client.post(closed_review.get_change_closed_url(), {"action": "reopen"})
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.reopen_as_editor(closed_review).status_code, 400)
         closed_review.refresh_from_db()
         self.assertTrue(closed_review.closed)
-
-    def test_invalid_close_action_returns_bad_request(self):
-        self.login(self.submitter, self.user_factory.password)
-        release = ReleaseSetup.setUpPublishableDraftRelease(self.codebase)
-        review = PeerReview.objects.create(codebase_release=release, submitter=self.submitter.member_profile)
-        response = self.client.post(review.get_change_closed_url(), {"action": "invalid"})
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(review.event_set.count(), 0)
 
     def test_both_restart_paths_require_uploaded_files(self):
         self.login(self.submitter, self.user_factory.password)
@@ -525,13 +515,9 @@ class CodebaseReleaseViewSetTestCase(BaseViewSetTestCase):
             submitter=self.submitter.member_profile,
             closed=True,
         )
-        for url, data in (
-            (release.get_request_peer_review_url(), {}),
-            (review.get_change_closed_url(), {"action": "reopen"}),
-        ):
-            with self.subTest(url=url):
-                response = self.client.post(url, data, HTTP_ACCEPT="application/json")
-                self.assertEqual(response.status_code, 400)
+        response = self.client.post(release.get_request_peer_review_url(), HTTP_ACCEPT="application/json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.reopen_as_editor(review).status_code, 400)
         review.refresh_from_db()
         release.refresh_from_db()
         self.assertTrue(review.closed)
@@ -542,6 +528,7 @@ class CodebaseReleaseViewSetTestCase(BaseViewSetTestCase):
 class ConcurrentPeerReviewRequestTestCase(TransactionTestCase):
     def setUp(self):
         self.submitter = UserFactory().create(username="submitter")
+        self.editor = UserFactory().create(username="editor", is_superuser=True)
         self.codebase = CodebaseFactory(submitter=self.submitter).create()
         self.release = ReleaseSetup.setUpPublishableDraftRelease(self.codebase)
 
@@ -575,8 +562,9 @@ class ConcurrentPeerReviewRequestTestCase(TransactionTestCase):
                     second_connected.set()
                 client = APIClient()
                 if name == "second" and second_review is not None:
-                    client.force_login(self.submitter)
-                    return client.post(second_review.get_change_closed_url(), {"action": "reopen"})
+                    client.force_authenticate(self.editor)
+                    url = reverse("library:peer-review-workspace-decision", kwargs={"slug": second_review.slug})
+                    return client.post(url, {"action": "reopen"})
                 client.force_authenticate(self.submitter)
                 return client.post(
                     release.get_request_peer_review_url(),
@@ -613,7 +601,7 @@ class ConcurrentPeerReviewRequestTestCase(TransactionTestCase):
             return [first.result(timeout=10), second.result(timeout=10)]
 
     @patch("library.models.PeerReview.send_author_requested_peer_review_email")
-    def test_direct_reopen_serializes_with_request_for_another_release(self, notify):
+    def test_editor_reopen_serializes_with_request_for_another_release(self, notify):
         first_review = PeerReview.objects.create(
             codebase_release=self.release,
             submitter=self.submitter.member_profile,
@@ -1064,6 +1052,17 @@ class PeerReviewInvitationTestCase(ReviewSetup, ResponseStatusCodesMixin, TestCa
         self.client.force_login(self.submitter)
         self.assertEqual(self.client.get(url).status_code, 404)
 
+    def test_review_link_opens_the_review_in_the_users_role(self):
+        url = self.review.get_absolute_url()
+        self.client.force_login(self.submitter)
+        self.assertRedirects(self.client.get(url), hub_url(self.review, "author"), fetch_redirect_response=False)
+        self.client.force_login(self.reviewer.member_profile.user)
+        self.assertRedirects(self.client.get(url), hub_url(self.review, "reviewer"), fetch_redirect_response=False)
+        self.client.force_login(self.editor.user)
+        self.assertEqual(self.client.get(url).status_code, 404)
+        assign_perm("library.change_peerreview", self.editor.user)
+        self.assertRedirects(self.client.get(url), hub_url(self.review, "editor"), fetch_redirect_response=False)
+
     def test_resend_invitation(self):
         # date_sent field should be updated when resending an invitation
         date_sent = self.invitation.date_sent
@@ -1235,12 +1234,12 @@ class PeerReviewFeedbackTestCase(ReviewSetup, ResponseStatusCodesMixin, TestCase
         self.assertEqual(response.json()["invitation"]["draft"], feedback.pk)
         self.assertEqual(self.invitation.feedback_set.count(), 1)
 
-    def test_close_with_submitted_feedback_requires_curatorial_handling(self):
+    def test_author_cannot_withdraw_once_feedback_is_submitted(self):
         feedback = self.invitation.accept()
         feedback.reviewer_submitted = True
         feedback.save(update_fields=["reviewer_submitted"])
         self.client.force_login(self.submitter)
-        response = self.client.post(self.review.get_change_closed_url(), {"action": "close"})
+        response = self.client.post(reverse("library:peer-review-workspace-withdraw", kwargs={"slug": self.review.slug}))
         self.assertEqual(response.status_code, 400)
         feedback.refresh_from_db()
         self.assertTrue(feedback.reviewer_submitted)

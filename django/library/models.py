@@ -1902,7 +1902,7 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         review = self.get_review()
         if review:
             return review.get_simplified_status_display()
-        return "Unreviewed"
+        return "Review closed" if self.is_review_closed else "Unreviewed"
 
     def get_review_download_url(self):
         if not self.share_uuid:
@@ -2195,6 +2195,11 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         return self.status == self.Status.REVIEW_COMPLETE
 
     @property
+    def is_review_closed(self):
+        """Still marked under review, but its review was closed, so nothing is reviewing it"""
+        return self.is_under_review and self.get_review() is None
+
+    @property
     def live(self):
         return self.is_published
 
@@ -2204,9 +2209,13 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         return not self.live and not self.is_review_complete
 
     def get_status_display(self):
+        if self.is_review_closed:
+            return _("Review closed")
         return self.Status(self.status).label
 
     def get_status_color(self):
+        if self.is_review_closed:
+            return "gray"
         COLOR_MAP = {
             self.Status.DRAFT: "warning",
             self.Status.UNPUBLISHED: "gray",
@@ -2765,9 +2774,6 @@ class PeerReview(models.Model):
     def get_edit_url(self):
         return reverse("library:profile-edit", kwargs={"user_pk": self.user.id})
 
-    def get_change_closed_url(self):
-        return reverse("library:peer-review-change-closed", kwargs={"slug": self.slug})
-
     def get_invite(self, member_profile):
         # return self.invitation_set.filter(candidate_reviewer=member_profile).first()
         return self.invitation_set.filter(reviewer__member_profile=member_profile).first()
@@ -2844,19 +2850,24 @@ class PeerReview(models.Model):
         if not self.is_closable:
             raise ValidationError("Completed reviews cannot be closed or reopened.")
 
-    def validate_cancellable(self):
+    @property
+    def is_cancellable(self):
+        """Whether the submitter may still withdraw or restart it: nobody has reviewed or decided anything yet"""
         protected_events = (
             PeerReviewEvent.REVIEWER_FEEDBACK_SUBMITTED.name,
             PeerReviewEvent.REVISIONS_REQUESTED.name,
             PeerReviewEvent.RELEASE_CERTIFIED.name,
         )
-        if (
+        return not (
             self.is_complete
             or self.is_awaiting_author_changes
             or self.codebase_release.is_review_complete
             or PeerReviewerFeedback.objects.for_review(self).with_review_decisions().exists()
             or self.event_set.filter(action__in=protected_events).exists()
-        ):
+        )
+
+    def validate_cancellable(self):
+        if not self.is_cancellable:
             raise ValidationError(
                 "This review has submitted feedback or an editorial decision. "
                 "Curatorial handling is required to close or reopen it."

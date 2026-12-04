@@ -26,7 +26,7 @@
           v-if="invitation.accepted !== false"
           class="ms-auto"
           confirm-label="Yes, decline"
-          danger
+          confirm-variant="btn-danger"
           title="The editor will be told"
           :disabled="pending"
           @confirm="reply(false)"
