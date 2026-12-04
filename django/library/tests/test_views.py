@@ -366,7 +366,9 @@ class CodebaseReleaseViewSetTestCase(BaseViewSetTestCase):
         release_count = self.codebase.releases.count()
         version_number = source_release.version_number
 
-        response = self.client.post(reverse("library:peer-review-workspace-withdraw", kwargs={"slug": closed_review.slug}))
+        response = self.client.post(
+            reverse("library:peer-review-workspace-withdraw", kwargs={"slug": closed_review.slug})
+        )
         self.assertEqual(response.status_code, 200)
 
         response = self.client.post(request_url, HTTP_ACCEPT="application/json")
@@ -1239,7 +1241,9 @@ class PeerReviewFeedbackTestCase(ReviewSetup, ResponseStatusCodesMixin, TestCase
         feedback.reviewer_submitted = True
         feedback.save(update_fields=["reviewer_submitted"])
         self.client.force_login(self.submitter)
-        response = self.client.post(reverse("library:peer-review-workspace-withdraw", kwargs={"slug": self.review.slug}))
+        response = self.client.post(
+            reverse("library:peer-review-workspace-withdraw", kwargs={"slug": self.review.slug})
+        )
         self.assertEqual(response.status_code, 400)
         feedback.refresh_from_db()
         self.assertTrue(feedback.reviewer_submitted)
@@ -1373,6 +1377,14 @@ class PeerReviewRoleVisibilityTestCase(ReviewSetup, TestCase):
             self.assertEqual(self.workspace(self.outsider, role).status_code, 404)
             url = reverse("library:peer-review-dashboard-data")
             self.assertEqual(self.client.get(url, {"role": role, "queue": "all"}).json()["count"], 0)
+
+    def test_editor_workspace_handles_legacy_invitation_without_reviewer(self):
+        invitation = self.review.invitation_set.get(reviewer=self.reviewer)
+        type(invitation).objects.filter(pk=invitation.pk).update(reviewer=None)
+        response = self.workspace(self.editor.user, "editor")
+        self.assertEqual(response.status_code, 200)
+        names = {item["reviewerName"] for item in response.json()["feedback"]}
+        self.assertIn(self.reviewer.member_profile.name, names)
 
 
 class GitHubWebhookTestCase(ResponseStatusCodesMixin, TestCase):

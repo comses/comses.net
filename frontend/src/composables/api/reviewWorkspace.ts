@@ -28,11 +28,9 @@ export interface ReviewSummary {
   authorUrl: string;
   programmingLanguages: string[];
   modelUrl: string;
-  // the release editor, for authors
   editUrl: string;
   publishUrl: string;
   published: boolean;
-  // the review archive, until the release is published
   downloadUrl: string;
   status:
     | "awaiting_reviewer_feedback"
@@ -45,11 +43,9 @@ export interface ReviewSummary {
   acceptedCount: number;
   pendingCount: number;
   submittedCount: number;
-  // what the review is waiting on, as a key and as words
   state: ReviewState;
   statusLabel: string;
   overdue: boolean;
-  // waiting on this user, in the role they see it in
   needsAction: boolean;
 }
 
@@ -58,7 +54,6 @@ export interface ReviewListResponse {
   count: number;
   page: number;
   pages: number;
-  // how many reviews matching the search are in each queue
   queueCounts: Record<"attention" | "inProgress" | "open" | "completed" | "closed" | "all", number>;
 }
 
@@ -66,18 +61,13 @@ export interface ThreadEvent {
   id: number;
   dateCreated: string;
   action: string;
-  // a link to their profile, unless they are anonymous to the author
   actor: string;
   actorUrl: string | null;
   actorAvatar: string | null;
-  // the reviewer an invitation went to
   subject: string | null;
   subjectUrl: string | null;
-  // the author's summary of changes, or an editor's reason for closing
   note: string;
-  // the feedback a submission delivered
   feedback: number | null;
-  // the editor's letter to the author and their private notes, as html
   letter: string;
   editorNote: string;
   message: string;
@@ -110,7 +100,6 @@ export interface WorkspaceFeedback {
   lastModified: string;
   submittedAt: string | null;
   invitation: number;
-  // each invitation's newest feedback belongs to the current round
   isCurrent: boolean;
   reviewerName: string;
   reviewerUrl: string;
@@ -124,9 +113,7 @@ export interface WorkspaceFeedback {
   isRunnable: boolean;
   runnableComments: string;
   privateReviewerNotes: string;
-  // reviewers get their own notes back to edit
   privateReviewerNotesRaw?: string;
-  // editors only
   notesToAuthorRaw?: string;
   privateEditorNotesRaw?: string;
 }
@@ -137,7 +124,6 @@ export interface OwnInvitation {
   canReply: boolean;
   due: string | null;
   overdue: boolean;
-  // the feedback being written this round
   draft: number | null;
   editorName: string;
   editorUrl: string;
@@ -153,7 +139,6 @@ export interface ReviewWorkspaceResponse {
   canClose?: boolean;
   canWithdraw?: boolean;
   invitation?: OwnInvitation;
-  // the review criteria, as html
   guidelines?: string;
 }
 
@@ -207,4 +192,13 @@ export function errorText(data: unknown, fallback: string) {
     .filter(message => message !== null && message !== undefined && message !== "")
     .map(String);
   return messages.join(" ") || fallback;
+}
+
+export function requireOk<T>(response: { status: number; data: T }): T {
+  if (response.status >= 400) throw new Error(errorText(response.data, ""));
+  return response.data;
+}
+
+export function errorMessage(err: unknown, fallback: string) {
+  return err instanceof Error && err.message ? err.message : fallback;
 }

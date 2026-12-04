@@ -19,7 +19,7 @@ const props = defineProps<{ name: string; src?: string | null; small?: boolean }
 const palette = ["#7e57c2", "#d9773a", "#26a69a", "#5b8bd0", "#b85c8a", "#8d7b68", "#6f9a2b"];
 
 const initials = computed(() =>
-  props.name
+  (props.name || "?")
     .split(/\s+/)
     .filter(Boolean)
     .slice(0, 2)
@@ -28,7 +28,10 @@ const initials = computed(() =>
 );
 
 const color = computed(() => {
-  const hash = [...props.name].reduce((sum, char) => (sum * 31 + char.charCodeAt(0)) >>> 0, 0);
+  const hash = [...(props.name || "")].reduce(
+    (sum, char) => (sum * 31 + char.charCodeAt(0)) >>> 0,
+    0
+  );
   return palette[hash % palette.length];
 });
 </script>

@@ -2,7 +2,6 @@
 import "@/scss/styles.scss";
 import "bootstrap";
 
-// fill in the review badges on load, after review work, and when returning to a cached page
 let countsRequest = 0;
 async function refreshReviewCounts() {
   const link = document.querySelector<HTMLAnchorElement>("#reviews-header-link");

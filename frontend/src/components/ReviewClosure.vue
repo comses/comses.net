@@ -52,7 +52,8 @@ import { ref } from "vue";
 import BootstrapModal from "@/components/BootstrapModal.vue";
 import ConfirmButton from "@/components/ConfirmButton.vue";
 import {
-  errorText,
+  errorMessage,
+  requireOk,
   useReviewWorkspaceAPI,
   type ReviewWorkspaceResponse,
 } from "@/composables/api/reviewWorkspace";
@@ -70,13 +71,14 @@ async function submit(action: "close" | "reopen") {
   pending.value = true;
   error.value = "";
   try {
-    const response = await decide(props.reviewId, { action, reason: reason.value || undefined });
-    if (response.status >= 400) throw new Error(errorText(response.data, ""));
+    const data = requireOk(
+      await decide(props.reviewId, { action, reason: reason.value || undefined })
+    );
     modal.value?.hide();
     reason.value = "";
-    emit("updated", response.data);
+    emit("updated", data);
   } catch (err) {
-    error.value = err instanceof Error && err.message ? err.message : "Couldn't update the review.";
+    error.value = errorMessage(err, "Couldn't update the review.");
   } finally {
     pending.value = false;
   }

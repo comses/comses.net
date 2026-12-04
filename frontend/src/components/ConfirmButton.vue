@@ -40,8 +40,6 @@
 <script setup lang="ts">
 import { nextTick, ref } from "vue";
 
-// once clicked, the button splits into cancel and the action itself
-
 defineOptions({ inheritAttrs: false });
 
 withDefaults(

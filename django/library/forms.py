@@ -16,10 +16,14 @@ from .review_hub import ROLES
 
 logger = logging.getLogger(__name__)
 
+MIN_REVIEW_COMMENT_LENGTH = 10
 
-class PeerReviewClosedActionForm(forms.Form):
-    reason = forms.CharField(required=False, max_length=2000)
-    action = forms.ChoiceField(choices=[("close", "Close"), ("reopen", "Reopen")])
+
+class PeerReviewCloseForm(forms.Form):
+    reason = forms.CharField(
+        max_length=2000,
+        error_messages={"required": "Enter a reason for closing."},
+    )
 
 
 class PeerReviewInvitationForm(forms.ModelForm):
@@ -110,15 +114,25 @@ def save_own_fields(form):
 
 
 class PeerReviewerFeedbackReviewerForm(forms.ModelForm):
-    """A reviewer's feedback, which can be saved as a draft in any state and is checked once submitted"""
+    """A reviewer's feedback, which can be saved as a draft in any state and is checked once submitted."""
 
-    # each criterion and the comments that must explain it when it isn't met
-    CRITERIA = {
-        "has_narrative_documentation": "narrative_documentation_comments",
-        "has_clean_code": "clean_code_comments",
-        "is_runnable": "runnable_comments",
-    }
-    MIN_COMMENT_LENGTH = 10
+    CRITERIA = (
+        (
+            "has_narrative_documentation",
+            "narrative_documentation_comments",
+            _("Recommended releases must have accompanying narrative documentation."),
+        ),
+        (
+            "has_clean_code",
+            "clean_code_comments",
+            _("Recommended releases should have clean code."),
+        ),
+        (
+            "is_runnable",
+            "runnable_comments",
+            _("Recommended releases must have runnable code."),
+        ),
+    )
 
     def clean(self):
         cleaned_data = super().clean()
@@ -134,22 +148,16 @@ class PeerReviewerFeedbackReviewerForm(forms.ModelForm):
         recommendation = cleaned_data.get("recommendation")
         if not recommendation:
             self.add_error("recommendation", "Please select a valid recommendation (accept or revise).")
-        for criterion, comments in self.CRITERIA.items():
-            if not cleaned_data.get(criterion) and len(cleaned_data.get(comments, "")) < self.MIN_COMMENT_LENGTH:
+        for criterion, comments, required_msg in self.CRITERIA:
+            met = cleaned_data.get(criterion)
+            if not met and len(cleaned_data.get(comments, "")) < MIN_REVIEW_COMMENT_LENGTH:
                 verbose_name = PeerReviewerFeedback._meta.get_field(comments).verbose_name
                 self.add_error(
-                    comments, f"Field {verbose_name} must have at least {self.MIN_COMMENT_LENGTH} characters"
+                    comments,
+                    f"Field {verbose_name} must have at least {MIN_REVIEW_COMMENT_LENGTH} characters",
                 )
-        if recommendation == ReviewerRecommendation.ACCEPT:
-            checklist_errors = []
-            if not cleaned_data.get("has_narrative_documentation"):
-                checklist_errors.append(_("Recommended releases must have accompanying narrative documentation."))
-            if not cleaned_data.get("has_clean_code"):
-                checklist_errors.append(_("Recommended releases should have clean code."))
-            if not cleaned_data.get("is_runnable"):
-                checklist_errors.append(_("Recommended releases must have runnable code."))
-            for error in checklist_errors:
-                self.add_error(None, error)
+            if recommendation == ReviewerRecommendation.ACCEPT and not met:
+                self.add_error(None, required_msg)
 
     def validate_editable(self):
         self.instance.validate_editable()
@@ -204,11 +212,10 @@ class PeerReviewerFeedbackEditorForm(forms.ModelForm):
         action = data.get("action")
         if action != "draft" and not self.instance.reviewer_submitted:
             raise forms.ValidationError("Wait for the reviewer to submit fresh feedback.")
-        min_length = PeerReviewerFeedbackReviewerForm.MIN_COMMENT_LENGTH
-        if action == "revisions" and len(data.get("notes_to_author", "").strip()) < min_length:
+        if action == "revisions" and len(data.get("notes_to_author", "").strip()) < MIN_REVIEW_COMMENT_LENGTH:
             self.add_error(
                 "notes_to_author",
-                f"Please provide at least {min_length} characters explaining the requested revisions.",
+                f"Please provide at least {MIN_REVIEW_COMMENT_LENGTH} characters explaining the requested revisions.",
             )
         return data
 

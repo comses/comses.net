@@ -1,11 +1,11 @@
 {% extends 'library/review/base.jinja' %}
 
-{% block content %}{# people who don't review yet are offered to sign up instead of an empty list #}
+{% block content %}
 {% set profile = request.user.member_profile %}
 <div id="review-dashboard" class="review-app" data-role="{{ role }}"
-    {%- if role == "reviewer" and not profile.is_reviewer %} data-join-profile-id="{{ profile.id }}"{% endif %}></div>{% endblock %}
+    {%- if role == "reviewer" and not profile.is_reviewer %} data-join-profile-id="{{ profile.id }}"{% endif %}></div>
+{% endblock %}
 
 {% block js %}{{ vite_asset("apps/review_dashboard.ts") }}{% endblock %}
 
-{# the review lists fill the viewport, so they have no footer #}
 {% block footer %}{% endblock %}

@@ -86,7 +86,6 @@ const emit = defineEmits<{ changed: [] }>();
 const { listInvitations, sendInvitation, resendInvitation, serverErrors } = useReviewEditorAPI();
 const invitations = ref<ReviewInvitation[]>([]);
 const candidateReviewer = ref<Reviewer | null>(null);
-// remounts the search to clear it after an invitation goes out
 const searchKey = ref(0);
 const invitationsLoaded = ref(false);
 const pending = ref(false);
@@ -98,7 +97,6 @@ const excludedIds = computed(() =>
   invitations.value.flatMap(inv => (inv.reviewer ? [inv.reviewer.id] : []))
 );
 
-// where each reviewer stands in the current round
 function standing(inv: ReviewInvitation) {
   if (inv.accepted === null) {
     return inv.isExpired

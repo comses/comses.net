@@ -216,7 +216,6 @@ function lastActive(reviewer: Reviewer) {
 }
 async function edit(reviewer: Reviewer) {
   editing.value = reviewer;
-  // the form reads the reviewer once it has rendered with it
   await nextTick();
   editForm.value?.resetForm();
   editModal.value?.show();

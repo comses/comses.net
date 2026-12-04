@@ -72,7 +72,7 @@ from .forms import (
     PeerReviewerFeedbackEditorForm,
     PeerReviewRevisionForm,
     PeerReviewFilterForm,
-    PeerReviewClosedActionForm,
+    PeerReviewCloseForm,
 )
 from .fs import (
     FileCategories,
@@ -120,7 +120,7 @@ from .serializers import (
 )
 from .review_hub import (
     ROLES as REVIEW_ROLES,
-    VIEWS as REVIEW_HUB_VIEWS,
+    ROLES_BY_VIEW as REVIEW_ROLES_BY_VIEW,
     hub_url,
     review_counts,
     review_role,
@@ -166,8 +166,7 @@ class ReviewHubView(LoginRequiredMixin, TemplateView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         selected = self.select_view()
-        role = next(role for role, view in REVIEW_HUB_VIEWS.items() if view == selected)
-        context.update(selected=selected, role=role)
+        context.update(selected=selected, role=REVIEW_ROLES_BY_VIEW[selected])
         return context
 
     def select_view(self):
@@ -259,10 +258,8 @@ def peer_review_dashboard_data(request):
     matching = search_reviews(role_reviews(request.user, role), role, form.cleaned_data["query"])
     queue = form.cleaned_data["queue"]
     reviews = matching.in_queue(queue)
-    # in the open queue, the reviews waiting on this user come first
     ordering = ("-needs_action",) if queue == "open" else ()
     reviews = reviews.order_by(*ordering, form.cleaned_data["order_by"], "pk")
-    # a page past the end, after its last review moved queue, shows the last page
     page = Paginator(reviews, 15).get_page(request.query_params.get("page"))
     return Response(
         {
@@ -299,11 +296,9 @@ def peer_review_workspace_decision(request, slug):
     editor = request.user.member_profile
     action = request.data.get("action")
     if action == "close":
-        form = PeerReviewClosedActionForm(request.data)
+        form = PeerReviewCloseForm(request.data)
         if not form.is_valid():
             return Response(form.errors, status=status.HTTP_400_BAD_REQUEST)
-        if not form.cleaned_data["reason"]:
-            return Response({"reason": ["Enter a reason for closing."]}, status=status.HTTP_400_BAD_REQUEST)
         review.close(editor, reason=form.cleaned_data["reason"], as_editor=True)
     elif action == "reopen":
         review.reopen(editor, as_editor=True)

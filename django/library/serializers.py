@@ -779,9 +779,9 @@ class CodebaseReleaseEditSerializer(CodebaseReleaseSerializer):
 class PeerReviewFeedbackReviewerSerializer(serializers.ModelSerializer):
     """A reviewer's own feedback, without the editor's notes"""
 
-    reviewer_name = serializers.CharField(source="invitation.reviewer.member_profile.name")
-    reviewer_url = serializers.CharField(source="invitation.reviewer.member_profile.profile_url")
-    reviewer_avatar = serializers.CharField(source="invitation.reviewer.member_profile.avatar_url", allow_null=True)
+    reviewer_name = serializers.CharField(source="invitation.reviewer_profile.name")
+    reviewer_url = serializers.CharField(source="invitation.reviewer_profile.profile_url")
+    reviewer_avatar = serializers.CharField(source="invitation.reviewer_profile.avatar_url", allow_null=True)
     private_reviewer_notes = serializers.SerializerMethodField()
     private_reviewer_notes_raw = MarkdownField(source="private_reviewer_notes", read_only=True)
 
@@ -855,14 +855,11 @@ class PeerReviewSummarySerializer(serializers.Serializer):
         # reviewers can only open an unpublished release through its share link
         data["model_url"] = release.share_url if role == "reviewer" else release.get_absolute_url()
         data["edit_url"] = release.get_edit_url() if role == "author" else ""
-        # a certified release waits for its author to publish it
         data["publish_url"] = release.get_publish_url() if role == "author" and release.is_review_complete else ""
         data["published"] = release.live
         # the review archive only exists until the release is published
         data["download_url"] = "" if release.live else release.get_review_download_url()
-        # what the review is waiting on, and whether it has waited too long
         data["state"], data["status_label"], data["overdue"] = getattr(self, f"{role}_status")(review)
-        # annotated by PeerReview.objects.for_role()
         data["needs_action"] = bool(getattr(review, "needs_action", False))
         return data
 
