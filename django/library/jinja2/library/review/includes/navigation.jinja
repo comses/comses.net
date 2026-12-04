@@ -1,0 +1,16 @@
+    {% set is_editor = request.user.has_perm('library.change_peerreview') %}
+    <nav class="nav nav-tabs" aria-label="Review roles">
+        {% for key, label in [('assigned', 'Assigned to me'), ('submissions', 'My submissions'), ('editorial', 'Editorial queue')] %}
+            {% if key != 'editorial' or is_editor %}
+                <a class="nav-link {{ 'active' if selected == key else '' }}" href="{{ url('library:peer-review-dashboard') }}?view={{ key }}" {% if selected == key %}aria-current="page"{% endif %}>
+                    {{ label }} <span data-review-count="{{ key }}" class="badge bg-secondary rounded-pill ms-1" hidden></span>
+                </a>
+            {% endif %}
+        {% endfor %}
+        {% if is_editor %}
+            <a class="nav-link {{ 'active' if selected == 'reviewers' else '' }}" href="{{ url('library:peer-reviewer-dashboard') }}" {% if selected == 'reviewers' %}aria-current="page"{% endif %}>Reviewers</a>
+        {% endif %}
+        <a class="nav-link text-muted" href="{{ url('library:peer-review-overview') }}" target="_blank" rel="noopener">
+            About <i class="fas fa-external-link-alt ms-1 small" aria-hidden="true"></i><span class="visually-hidden">(opens in a new tab)</span>
+        </a>
+    </nav>

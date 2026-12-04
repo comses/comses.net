@@ -1,0 +1,14 @@
+{% extends 'base.jinja' %}
+
+{% block body_class %}review-layout{% endblock %}
+
+{# the review tabs head every review page, right under the site's navbar #}
+{% block introduction_section %}
+    <header class="review-introduction">
+        <div class="container">{% include 'library/review/includes/navigation.jinja' %}</div>
+    </header>
+{% endblock %}
+
+{% block page %}
+    <div class="review-page">{{ super() }}</div>
+{% endblock %}

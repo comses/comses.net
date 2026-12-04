@@ -2,7 +2,13 @@
 
 Dear {{ invitation.invitee }},
 
-The author of [{{ release.title }}]({{ build_absolute_uri(release.share_url) }}) has made changes based on your feedback has requested that their model be reviewed again.
+The author of [{{ release.title }}]({{ build_absolute_uri(release.share_url) }}) has submitted a revision.
+
+{% if changes_made %}
+**What changed:**
+
+{{ changes_made }}
+{% endif %}
 
 We would appreciate if you would be willing to check the model again and [provide feedback again]({{ build_absolute_uri(feedback.get_absolute_url()) }}) based on the same criteria, listed below.
 

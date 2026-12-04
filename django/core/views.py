@@ -380,10 +380,7 @@ class MemberProfileViewSet(SpamCatcherViewSetMixin, HtmlActionRendererMixin, Com
         queryset = self.queryset
         if self.action != "list":
             queryset = queryset.accessible(self.request.user)
-        if self.action == "retrieve":
-            return queryset.with_peer_review_invitations()
-        else:
-            return queryset.with_user()
+        return queryset.with_user()
 
     def get_retrieve_context(self, instance):
         context = super().get_retrieve_context(instance)

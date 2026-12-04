@@ -1,0 +1,794 @@
+$review-rule: $gray-200;
+$review-action: $button-color-primary;
+$review-private: #6f42c1;
+// the review apps are wider than the site's container, and centered like it
+$review-width: 80rem;
+
+.review-introduction {
+  margin-top: $navbar-height;
+  padding-top: 1.75rem;
+  background: $gray-100;
+  border-bottom: 1px solid $review-rule;
+  > .container {
+    max-width: $review-width;
+    padding: 0 0.25rem;
+  }
+  .nav-tabs {
+    justify-content: center;
+    margin-bottom: -1px;
+    background: none;
+    border-bottom: 0;
+    .nav-link {
+      margin-bottom: 0;
+      padding: 0.625rem 1.25rem;
+      color: $gray-700;
+      &:hover:not(.active) {
+        border-color: $review-rule $review-rule transparent;
+      }
+      &.active {
+        color: $gray-900;
+        font-weight: 600;
+        background: $white;
+        border-color: $review-rule $review-rule $white;
+      }
+    }
+  }
+}
+
+.review-page {
+  font-size: 0.9375rem;
+  line-height: 1.55;
+  .page {
+    padding: 0;
+  }
+  // the lists have no inner padding, so their dividers meet each other and the app's edges
+  .page > .container {
+    max-width: $review-width;
+    padding: 0;
+  }
+  strong {
+    font-weight: 600;
+  }
+  .form-label {
+    font-size: 0.875rem;
+    font-weight: 500;
+  }
+  a:not(.btn):not(.nav-link) {
+    color: $gray-700;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    // people's names read as names and link to their profiles
+    &.review-person {
+      color: inherit;
+      text-decoration: none;
+      &[href]:hover {
+        text-decoration: underline;
+      }
+    }
+  }
+  .preserve-lines {
+    white-space: pre-wrap;
+  }
+  details > summary {
+    width: fit-content;
+    color: $link-color;
+    font-size: 0.875rem;
+    cursor: pointer;
+  }
+}
+
+// shared pieces
+
+.review-avatar {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  color: $white;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  border-radius: 50%;
+  object-fit: cover;
+  &.review-avatar-sm {
+    width: 1.75rem;
+    height: 1.75rem;
+    font-size: 0.625rem;
+  }
+}
+
+.review-private-note {
+  margin-top: 0.75rem;
+  padding: 0.5rem 0.75rem;
+  background: rgba($review-private, 0.04);
+  border-left: 3px solid rgba($review-private, 0.35);
+}
+
+.review-private-note,
+.review-thread-body,
+.review-guidelines {
+  > :last-child,
+  p:last-child {
+    margin-bottom: 0;
+  }
+}
+
+// lists
+
+.review-list {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.review-list-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.review-list-pane {
+  display: flex;
+  flex: 1 1 100%;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  transition: flex-basis 0.25s ease;
+  .review-split & {
+    flex: 0 0 22rem;
+    border-right: 1px solid $review-rule;
+  }
+  .review-split.is-wide & {
+    flex-basis: 34rem;
+  }
+}
+
+.review-list-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 1rem;
+  border-bottom: 1px solid $review-rule;
+  .form-select {
+    width: auto;
+  }
+}
+
+.review-list-search {
+  flex: 1 1 14rem;
+  max-width: 24rem;
+}
+
+.review-queues {
+  display: flex;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid $input-border-color;
+  border-radius: $border-radius-sm;
+}
+
+.review-queue {
+  padding: 0.25rem 0.75rem;
+  color: $gray-700;
+  font-size: 0.875rem;
+  white-space: nowrap;
+  background: none;
+  border: 0;
+  & + & {
+    border-left: 1px solid $input-border-color;
+  }
+  &:hover {
+    background: $gray-100;
+  }
+  &.active {
+    color: $gray-900;
+    font-weight: 600;
+    background: $gray-200;
+  }
+  &:focus-visible {
+    outline: 2px solid $review-action;
+    outline-offset: -2px;
+  }
+}
+
+.review-queue-count {
+  margin-left: 0.25rem;
+  color: $gray-600;
+  font-weight: 400;
+}
+
+.review-sort {
+  display: flex;
+  gap: 0.25rem;
+  align-items: center;
+  margin-left: auto;
+  color: $gray-600;
+  .form-select {
+    color: $gray-700;
+    border-color: transparent;
+    &:hover {
+      border-color: $input-border-color;
+    }
+  }
+}
+
+.review-list-rows {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  &[aria-busy="true"] {
+    opacity: 0.6;
+  }
+  // the footer's rule closes the list
+  > li:last-child,
+  > li:last-child > .review-list-row {
+    border-bottom: 0;
+  }
+}
+
+.review-list-row {
+  display: grid;
+  grid-template-areas: "title title" "meta age" "status status";
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.125rem 0.75rem;
+  align-items: center;
+  width: 100%;
+  padding: 0.75rem 1rem;
+  color: inherit;
+  text-align: left;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid $review-rule;
+  &:hover {
+    background: $gray-100;
+  }
+  // the open review, kept neutral so green stays for what needs doing
+  &.active {
+    background: mix($gray-100, $gray-200);
+    box-shadow: inset 3px 0 $gray-600;
+  }
+  &:focus-visible {
+    outline: 2px solid $review-action;
+    outline-offset: -2px;
+  }
+}
+
+.review-list-title {
+  display: flex;
+  grid-area: title;
+  gap: 0.5rem;
+  align-items: center;
+  min-width: 0;
+  font-weight: 600;
+  .badge {
+    flex-shrink: 0;
+  }
+}
+
+.review-list-meta {
+  grid-area: meta;
+  color: $gray-600;
+  font-size: 0.8125rem;
+}
+
+.review-list-status {
+  grid-area: status;
+  margin-top: 0.25rem;
+}
+
+.review-list-age {
+  grid-area: age;
+  justify-self: end;
+  color: $gray-600;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+
+.review-list-empty {
+  flex: 1;
+  margin: 0;
+  padding: 3rem 1rem;
+  color: $gray-600;
+  text-align: center;
+}
+
+.review-list-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0.75rem 1rem;
+  color: $gray-600;
+  font-size: 0.8125rem;
+  border-top: 1px solid $review-rule;
+  // widening only matters beside an open item
+  .review-list-widen {
+    padding: 0.25rem 0.5rem;
+    color: $gray-600;
+    &:hover {
+      color: $gray-900;
+    }
+    @include media-breakpoint-down(lg) {
+      visibility: hidden;
+    }
+  }
+  // a page button with nowhere to go is filled in, not outlined
+  .btn:disabled {
+    color: $gray-500;
+    background: $gray-200;
+    border-color: $gray-200;
+    opacity: 1;
+  }
+}
+
+.review-list-detail {
+  --review-gutter: 2rem;
+  flex: 1;
+  min-width: 0;
+  padding: 0 var(--review-gutter) 2rem;
+  overflow-y: auto;
+}
+
+.review-signup {
+  max-width: 34rem;
+  margin: 0 auto;
+  padding: 4rem 1rem;
+  h2 {
+    margin-bottom: 0.75rem;
+    font-size: 1.5rem;
+  }
+  > p {
+    margin-bottom: 2rem;
+    color: $gray-700;
+  }
+}
+
+.review-signup-icon {
+  margin-bottom: 1.25rem;
+  color: $gray-300;
+  font-size: 3rem;
+}
+
+// where the open review will be
+.review-list-placeholder {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  color: $gray-200;
+  font-size: 4rem;
+}
+
+@include media-breakpoint-down(lg) {
+  .review-list,
+  .review-list-body {
+    display: block;
+  }
+  .review-list-placeholder {
+    display: none;
+  }
+  .review-split .review-list-pane {
+    border-right: 0;
+  }
+  .is-open > .review-list-toolbar,
+  .is-open .review-list-pane {
+    display: none;
+  }
+  .review-list-detail {
+    --review-gutter: 1rem;
+    padding-top: 0.5rem;
+  }
+}
+
+// workspace
+
+// its rule runs out to the rail and the app's edge
+.review-workspace-header {
+  margin: 0 calc(-1 * var(--review-gutter, 0px)) 1.5rem;
+  padding: 1.25rem var(--review-gutter, 0px) 1rem;
+  border-bottom: 1px solid $review-rule;
+  h2 {
+    margin-bottom: 0.5rem;
+    font-size: 1.5rem;
+    font-weight: 600;
+    .badge {
+      font-size: 0.875rem;
+      vertical-align: middle;
+    }
+  }
+}
+
+.review-workspace-title {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: flex-start;
+  justify-content: space-between;
+  h2 {
+    flex: 1 1 20rem;
+    min-width: 0;
+  }
+  h2 a:not(.btn):not(.nav-link) {
+    color: $link-color;
+    text-decoration: none;
+    &:hover {
+      text-decoration: underline;
+    }
+  }
+}
+
+.review-workspace-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+  align-items: center;
+}
+
+.review-people {
+  // its rule runs out to the rail and the app's edge, like the header's
+  margin: 1rem calc(-1 * var(--review-gutter, 0px)) 0;
+  padding: 0.75rem var(--review-gutter, 0px) 0;
+  border-top: 1px solid $review-rule;
+}
+
+.review-people-label {
+  margin: 0 0 0.25rem;
+  color: $gray-600;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.review-roster {
+  > li {
+    display: grid;
+    grid-template-columns: 1.75rem minmax(0, 14rem) minmax(0, 1fr) auto;
+    gap: 0.75rem;
+    align-items: center;
+    min-height: 2.5rem;
+    padding: 0.25rem 0;
+  }
+  > .is-inactive {
+    color: $gray-600;
+  }
+  @include media-breakpoint-down(md) {
+    > li {
+      grid-template-columns: 1.75rem minmax(0, 1fr) auto;
+      gap: 0 0.75rem;
+    }
+    .review-roster-status {
+      grid-row: 2;
+      grid-column: 2;
+    }
+    .review-avatar {
+      grid-row: span 2;
+    }
+  }
+}
+
+.review-roster-name {
+  font-weight: 600;
+}
+
+.review-roster-status {
+  color: $gray-600;
+  font-size: 0.875rem;
+  .fas {
+    width: 1rem;
+    margin-right: 0.375rem;
+    text-align: center;
+  }
+}
+
+.review-roster-invite {
+  > div {
+    grid-column: 2 / 4;
+    max-width: 32rem;
+  }
+  > :nth-child(2):last-child {
+    grid-column: 2 / -1;
+  }
+}
+
+.review-avatar-add {
+  color: $gray-500;
+  background: $gray-100;
+}
+
+// a vertical rule joins events and cards, like an issue thread
+.review-thread {
+  position: relative;
+  &::before {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: calc(1.125rem - 1px);
+    width: 2px;
+    content: "";
+    background: $review-rule;
+  }
+  > li {
+    position: relative;
+  }
+}
+
+.review-thread-icon {
+  display: flex;
+  flex-shrink: 0;
+  justify-content: center;
+  width: 2.25rem;
+  .fas {
+    width: 1.5rem;
+    height: 1.5rem;
+    color: $gray-600;
+    font-size: 0.625rem;
+    line-height: calc(1.5rem - 4px);
+    text-align: center;
+    background: $white;
+    border: 2px solid $review-rule;
+    border-radius: 50%;
+  }
+}
+
+.review-thread-line {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  padding: 0.375rem 0;
+  color: $gray-600;
+  font-size: 0.875rem;
+  strong {
+    color: $gray-800;
+  }
+  time {
+    flex-shrink: 0;
+  }
+}
+
+.review-thread-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.review-thread-round {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  margin: 1.5rem 0 0.5rem;
+  color: $gray-600;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  &::after {
+    flex: 1;
+    height: 1px;
+    content: "";
+    background: $review-rule;
+  }
+}
+
+.review-thread-feedback,
+.review-thread-note {
+  display: flex;
+  gap: 0.75rem;
+  align-items: flex-start;
+  margin: 1rem 0;
+  .review-avatar {
+    box-shadow: 0 0 0 4px $white;
+  }
+}
+
+.review-thread-card {
+  flex: 1;
+  min-width: 0;
+  background: $white;
+  border: 1px solid $gray-300;
+  border-radius: 0.5rem;
+  > header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.5rem;
+    align-items: center;
+    padding: 0.5rem 1rem;
+    color: $gray-600;
+    font-size: 0.875rem;
+    background: $gray-100;
+    border-bottom: 1px solid $gray-300;
+    border-radius: 0.5rem 0.5rem 0 0;
+    strong {
+      color: $gray-800;
+    }
+    time {
+      margin-left: auto;
+    }
+  }
+}
+
+.review-thread-body {
+  padding: 0.75rem 1rem;
+  details[open] > summary {
+    margin-bottom: 0.5rem;
+  }
+}
+
+.review-criteria {
+  li {
+    display: grid;
+    grid-template-columns: 1.25rem minmax(0, 1fr);
+    gap: 0.5rem;
+    padding: 0.5rem 0;
+    & + li {
+      border-top: 1px dashed $review-rule;
+    }
+  }
+  .fas {
+    margin-top: 0.3rem;
+  }
+  p {
+    margin: 0.125rem 0 0;
+    color: $gray-700;
+  }
+}
+
+.review-composer {
+  margin: 1.5rem 0 0 3rem;
+  border: 1px solid $review-action;
+  border-radius: 0.5rem;
+  > header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1rem;
+    align-items: center;
+    padding: 0.625rem 1rem;
+    background: rgba($review-action, 0.1);
+    border-bottom: 1px solid rgba($review-action, 0.4);
+    border-radius: 0.5rem 0.5rem 0 0;
+    h3 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 600;
+    }
+    small {
+      margin-left: auto;
+      color: $gray-600;
+    }
+  }
+  @include media-breakpoint-down(md) {
+    margin-left: 0;
+  }
+}
+
+.review-criterion {
+  margin-bottom: 1.25rem;
+  padding-bottom: 1.25rem;
+  border-bottom: 1px dashed $review-rule;
+  legend {
+    margin-bottom: 0.125rem;
+    font-size: 0.9375rem;
+    font-weight: 600;
+  }
+  legend + p {
+    margin-bottom: 0.5rem;
+    color: $gray-600;
+    font-size: 0.875rem;
+  }
+}
+
+.review-guidelines {
+  max-height: 20rem;
+  margin-top: 0.5rem;
+  padding: 0.75rem 1rem;
+  overflow-y: auto;
+  font-size: 0.875rem;
+  background: $gray-100;
+  border-radius: 0.375rem;
+}
+
+.reviewer-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 0.25rem 0.75rem;
+  align-items: start;
+  padding: 1rem;
+  border-bottom: 1px solid $review-rule;
+  &.is-inactive .review-avatar {
+    opacity: 0.4;
+  }
+  .review-avatar {
+    grid-row: span 2;
+  }
+  p {
+    margin: 0 0 0.25rem;
+  }
+  @include media-breakpoint-down(md) {
+    .reviewer-row-actions {
+      grid-column: 2 / -1;
+      grid-row: 3;
+    }
+  }
+}
+
+.reviewer-row-who {
+  .badge {
+    margin-left: 0.5rem;
+    vertical-align: 0.1em;
+  }
+  small a {
+    color: $gray-600;
+    text-decoration: none;
+    &:hover {
+      text-decoration: underline;
+    }
+  }
+}
+
+.reviewer-row-details {
+  grid-column: 2 / -1;
+  font-size: 0.875rem;
+}
+
+.reviewer-row-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1.25rem;
+  color: $gray-600;
+  font-size: 0.8125rem;
+  .fas {
+    margin-right: 0.25rem;
+    color: $gray-500;
+  }
+}
+
+p.reviewer-row-notes {
+  margin: 0.5rem 0 0;
+  padding-left: 0.75rem;
+  color: $gray-700;
+  border-left: 2px solid $review-rule;
+}
+
+// once the window is wider than the app, its sides close off the dividers
+@media (min-width: $review-width) {
+  .review-app {
+    border-right: 1px solid $review-rule;
+    border-left: 1px solid $review-rule;
+  }
+}
+
+// on large screens the lists fill the viewport, and the list and the open item scroll independently
+@include media-breakpoint-up(lg) {
+  body.review-layout {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    // the site zeroes body padding with !important
+    padding-top: $navbar-height !important;
+    overflow: hidden;
+    > .alert,
+    .review-introduction {
+      flex-shrink: 0;
+    }
+    .review-introduction {
+      margin-top: 0;
+    }
+    .review-page,
+    .review-page .page > .container {
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .review-page .page {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+    }
+    .review-app {
+      flex: 1;
+      min-height: 0;
+    }
+  }
+}

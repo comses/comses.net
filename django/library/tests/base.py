@@ -4,6 +4,8 @@ from pathlib import Path
 import random
 from uuid import UUID
 
+from django.urls import reverse
+
 from core.tests.base import ContentModelFactory, UserFactory
 from library.fs import FileCategories
 from library.models import (
@@ -170,6 +172,11 @@ class ReviewSetup:
             codebase_release=cls.codebase_release,
         )
         cls.review = cls.review_factory.create()
+
+    def workspace(self, user, role):
+        self.client.force_login(user)
+        url = reverse("library:peer-review-workspace", kwargs={"slug": self.review.slug})
+        return self.client.get(url, {"role": role})
 
 
 class ReleaseSetup:
