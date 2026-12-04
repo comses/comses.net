@@ -2575,6 +2575,8 @@ class PeerReviewQuerySet(models.QuerySet):
     QUEUES = {
         "attention": Q(closed=False, needs_action=True),
         "in_progress": Q(closed=False, needs_action=False) & ~Q(status=ReviewStatus.COMPLETE),
+        # authors and reviewers see their attention and in-progress reviews together
+        "open": Q(closed=False) & ~Q(status=ReviewStatus.COMPLETE),
         "completed": Q(closed=False, status=ReviewStatus.COMPLETE),
         "closed": Q(closed=True),
         "all": Q(),

@@ -854,6 +854,8 @@ class PeerReviewSummarySerializer(serializers.Serializer):
         data["edit_url"] = release.get_edit_url() if role == "author" else ""
         # what the review is waiting on, and whether it has waited too long
         data["state"], data["status_label"], data["overdue"] = getattr(self, f"{role}_status")(review)
+        # annotated by PeerReview.objects.for_role()
+        data["needs_action"] = bool(getattr(review, "needs_action", False))
         return data
 
     def editor_status(self, review):

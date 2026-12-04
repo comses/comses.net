@@ -152,9 +152,6 @@ $review-width: 80rem;
   gap: 0.5rem;
   padding: 1rem;
   border-bottom: 1px solid $review-rule;
-  .form-select {
-    width: auto;
-  }
 }
 
 .review-list-search {
@@ -200,13 +197,28 @@ $review-width: 80rem;
   font-weight: 400;
 }
 
+// marks reviews waiting on this user, like an unread message
+.review-attention-dot {
+  flex-shrink: 0;
+  width: 0.5rem;
+  height: 0.5rem;
+  background: $secondary-color;
+  border-radius: 50%;
+}
+
+// sits right above the rows it orders
+.review-list-sortbar {
+  padding: 0.25rem 0.5rem;
+  border-bottom: 1px solid $review-rule;
+}
+
 .review-sort {
   display: flex;
   gap: 0.25rem;
   align-items: center;
-  margin-left: auto;
   color: $gray-600;
   .form-select {
+    width: auto;
     color: $gray-700;
     border-color: transparent;
     &:hover {

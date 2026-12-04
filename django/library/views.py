@@ -257,7 +257,11 @@ def peer_review_dashboard_data(request):
         return Response(form.errors, status=status.HTTP_400_BAD_REQUEST)
     role = form.cleaned_data["role"]
     matching = search_reviews(role_reviews(request.user, role), role, form.cleaned_data["query"])
-    reviews = matching.in_queue(form.cleaned_data["queue"]).order_by(form.cleaned_data["order_by"], "pk")
+    queue = form.cleaned_data["queue"]
+    reviews = matching.in_queue(queue)
+    # in the open queue, the reviews waiting on this user come first
+    ordering = ("-needs_action",) if queue == "open" else ()
+    reviews = reviews.order_by(*ordering, form.cleaned_data["order_by"], "pk")
     # a page past the end, after its last review moved queue, shows the last page
     page = Paginator(reviews, 15).get_page(request.query_params.get("page"))
     return Response(

@@ -44,6 +44,8 @@ export interface ReviewSummary {
   state: ReviewState;
   statusLabel: string;
   overdue: boolean;
+  // waiting on this user, in the role they see it in
+  needsAction: boolean;
 }
 
 export interface ReviewListResponse {
@@ -52,7 +54,7 @@ export interface ReviewListResponse {
   page: number;
   pages: number;
   // how many reviews matching the search are in each queue
-  queueCounts: Record<"attention" | "inProgress" | "completed" | "closed" | "all", number>;
+  queueCounts: Record<"attention" | "inProgress" | "open" | "completed" | "closed" | "all", number>;
 }
 
 export interface ThreadEvent {
