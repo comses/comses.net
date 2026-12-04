@@ -1,162 +1,185 @@
 <template>
-  <div>
-    <h2>Invite a Reviewer</h2>
-    <div class="container-fluid" v-if="!candidateReviewer">
-      <div class="row">
-        <div class="col-12 px-0 mb-3">
+  <section class="review-people" aria-labelledby="reviewers-heading">
+    <h3 id="reviewers-heading" class="review-people-label">Reviewers</h3>
+    <p v-if="!invitationsLoaded && !errors.length" class="small text-muted mb-0">Loading…</p>
+    <template v-else-if="invitationsLoaded">
+      <ul v-if="invitations.length || !disabled" class="review-roster list-unstyled mb-0">
+        <li
+          v-for="inv in invitations"
+          :key="inv.id"
+          :class="{ 'is-inactive': inv.accepted === false }"
+        >
+          <ReviewAvatar
+            :name="inv.reviewer?.memberProfile.name ?? 'Former reviewer'"
+            :src="inv.reviewer?.memberProfile.avatarUrl"
+            small
+          />
+          <a
+            v-if="inv.reviewer"
+            class="review-roster-name text-truncate review-person"
+            :href="inv.reviewer.memberProfile.profileUrl"
+            >{{ inv.reviewer.memberProfile.name }}</a
+          >
+          <span v-else class="review-roster-name text-truncate text-muted">Former reviewer</span>
+          <span class="review-roster-status" :class="{ 'text-danger': inv.isFeedbackOverdue }">
+            <i :class="`fas ${standing(inv).icon}`" aria-hidden="true"></i>{{ standing(inv).text }}
+          </span>
+          <button
+            v-if="!disabled && inv.accepted === null && inv.reviewer"
+            type="button"
+            class="btn btn-link btn-sm p-0"
+            :disabled="pending"
+            @click="resendEmail(inv.slug)"
+          >
+            {{ inv.isExpired ? "Invite again" : "Resend" }}
+          </button>
+        </li>
+        <li v-if="!disabled" class="review-roster-invite">
+          <span class="review-avatar review-avatar-sm review-avatar-add" aria-hidden="true">
+            <i class="fas fa-plus"></i>
+          </span>
           <ReviewerSearch
+            :key="searchKey"
             v-model="candidateReviewer"
-            label="Search by name, email address, or username among existing CoMSES Net members"
-            placeholder="Find a reviewer"
+            :excluded-ids="excludedIds"
+            label="Invite a reviewer"
+            placeholder="Invite a reviewer by name or email"
           />
-        </div>
-      </div>
-    </div>
-    <div class="container" v-else>
-      <div class="row py-2">
-        <div class="col-2 ps-0">
-          <img
-            v-if="candidateReviewer.memberProfile.avatarUrl"
-            class="d-block img-thumbnail"
-            :src="candidateReviewer.memberProfile.avatarUrl"
-            alt="Profile Image"
-          />
-          <img
-            v-else
-            class="d-block img-thumbnail"
-            data-src="holder.js/100x100?text=No Picture Available"
-            alt="No Picture Available"
-          />
-        </div>
-        <div class="col-10 pe-0">
-          <h2>
-            {{ candidateReviewer.memberProfile.name }}
-            <div class="btn-group float-end" role="group">
-              <button class="btn btn-primary" @click="sendEmail" type="button">Invite</button>
-              <button class="btn btn-danger" @click="candidateReviewer = null" type="button">
-                Cancel
-              </button>
-            </div>
-          </h2>
-          <div class="tag-list">
-            <div
-              class="tag mx-1"
-              v-for="tag in candidateReviewer.memberProfile.tags"
-              :key="tag.name"
-            >
-              {{ tag.name }}
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-    <h2 class="mt-4">Invited Reviewers</h2>
-    <div class="container-fluid" v-if="invitations && invitations.length > 0">
-      <div class="row border-bottom py-2" v-for="inv in invitations" :key="inv.dateCreated">
-        <div class="col-xs-12 col-sm-2 ps-0">
-          <img
-            v-if="inv.reviewer.memberProfile.avatarUrl"
-            class="d-block img-thumbnail"
-            :src="inv.reviewer.memberProfile.avatarUrl"
-            alt="Profile Image"
-          />
-          <img
-            v-else
-            class="d-block img-thumbnail"
-            data-src="holder.js/100x100?text=No Picture Available"
-            alt="No Picture Available"
-          />
-        </div>
-        <div class="col-xs-12 col-sm-10 pe-0">
-          <h3>
-            {{ inv.reviewer.memberProfile.name }}
-            <span :class="`badge bg-${getStatusDisplay(inv).variant}`">{{
-              getStatusDisplay(inv).label
-            }}</span>
-            <span class="float-md-end">
-              <button
-                v-if="!disabled"
-                class="btn btn-outline-secondary"
-                @click="resendEmail(inv.slug)"
-              >
-                Resend Invite
-              </button>
-            </span>
-          </h3>
-          <span v-if="!inv.accepted" class="badge bg-gray">Expires {{ inv.expirationDate }}</span>
-          <div class="tag-list">
-            <div class="tag mx-1" v-for="tag in inv.reviewer.memberProfile.tags" :key="tag.name">
-              {{ tag.name }}
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-    <p v-else>No reviewers have been invited</p>
-  </div>
+          <button
+            v-if="candidateReviewer"
+            class="btn btn-sm btn-primary"
+            type="button"
+            :disabled="pending"
+            @click="sendEmail"
+          >
+            {{ pending ? "Sending…" : "Send invitation" }}
+          </button>
+        </li>
+      </ul>
+      <p v-else class="small text-muted mb-0">No one was invited.</p>
+    </template>
+    <button v-else class="btn btn-sm btn-outline-gray" @click="retrieveInvitations">
+      Try again
+    </button>
+    <p v-if="errors.length" class="small text-danger mt-1 mb-0" role="alert">
+      <span v-for="error in errors" :key="error" class="d-block">{{ error }}</span>
+    </p>
+    <p v-if="success" class="small text-success mt-1 mb-0" role="status">{{ success }}</p>
+  </section>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useReviewEditorAPI } from "@/composables/api";
+import ReviewAvatar from "@/components/ReviewAvatar.vue";
 import ReviewerSearch from "@/components/ReviewerSearch.vue";
+import type { ReviewSummary, WorkspaceFeedback } from "@/composables/api/reviewWorkspace";
 import type { Reviewer, ReviewInvitation } from "@/types";
+import { formatDate } from "@/util";
 
 const props = defineProps<{
   reviewId: string;
-  disabled: boolean;
+  review: ReviewSummary;
+  feedback: WorkspaceFeedback[];
 }>();
-
-const emit = defineEmits(["pollEvents"]);
-
-const { listInvitations, sendInvitation, resendInvitation } = useReviewEditorAPI();
-
+const emit = defineEmits<{ changed: [] }>();
+const { listInvitations, sendInvitation, resendInvitation, serverErrors } = useReviewEditorAPI();
 const invitations = ref<ReviewInvitation[]>([]);
 const candidateReviewer = ref<Reviewer | null>(null);
+// remounts the search to clear it after an invitation goes out
+const searchKey = ref(0);
+const invitationsLoaded = ref(false);
+const pending = ref(false);
+const errors = ref<string[]>([]);
+const success = ref("");
 
-onMounted(async () => {
-  await retrieveInvitations();
-});
+const disabled = computed(() => props.review.closed || props.review.status === "complete");
+const excludedIds = computed(() =>
+  invitations.value.flatMap(inv => (inv.reviewer ? [inv.reviewer.id] : []))
+);
 
+// where each reviewer stands in the current round
+function standing(inv: ReviewInvitation) {
+  if (inv.accepted === null) {
+    return inv.isExpired
+      ? { text: "Invitation expired", icon: "fa-envelope" }
+      : { text: `Invited ${formatDate(inv.dateSent)}`, icon: "fa-envelope" };
+  }
+  if (inv.accepted === false) return { text: "Declined", icon: "fa-ban" };
+  if (inv.feedbackDueDate) {
+    return inv.isFeedbackOverdue
+      ? { text: `Feedback overdue since ${formatDate(inv.feedbackDueDate)}`, icon: "fa-clock" }
+      : { text: `Feedback due ${formatDate(inv.feedbackDueDate)}`, icon: "fa-hourglass-half" };
+  }
+  const latest = props.feedback.find(item => item.invitation === inv.id && item.isCurrent);
+  if (latest?.reviewerSubmitted) {
+    const date = latest.submittedAt ?? latest.lastModified;
+    return { text: `Submitted ${formatDate(date)}`, icon: "fa-check" };
+  }
+  return { text: "Accepted", icon: "fa-handshake" };
+}
+
+onMounted(retrieveInvitations);
+// invitation due dates depend on the review's status and closed state
+watch(
+  () => [props.review.status, props.review.closed],
+  () => retrieveInvitations()
+);
 async function retrieveInvitations() {
-  const response = await listInvitations(props.reviewId);
-  invitations.value = response.data.results;
+  try {
+    const response = await listInvitations(props.reviewId);
+    if (response.status >= 400) throw new Error();
+    invitations.value = response.data;
+    invitationsLoaded.value = true;
+    errors.value = [];
+  } catch {
+    errors.value = serverErrors.value.length
+      ? [...serverErrors.value]
+      : ["Couldn't load reviewers."];
+  }
 }
-
-async function sendEmail() {
-  if (candidateReviewer.value) {
-    await sendInvitation(props.reviewId, candidateReviewer.value);
-    candidateReviewer.value = null;
+function stopInviting() {
+  candidateReviewer.value = null;
+  searchKey.value++;
+}
+async function send(
+  request: () => Promise<{ status: number }>,
+  done: string,
+  failed: string,
+  clearSearch = false
+) {
+  if (pending.value) return;
+  pending.value = true;
+  errors.value = [];
+  success.value = "";
+  try {
+    if ((await request()).status >= 400) throw new Error();
+    if (clearSearch) stopInviting();
     await retrieveInvitations();
-    emit("pollEvents");
+    success.value = done;
+    emit("changed");
+  } catch {
+    errors.value = serverErrors.value.length ? [...serverErrors.value] : [failed];
+  } finally {
+    pending.value = false;
   }
 }
-
-async function resendEmail(invitationSlug: string) {
-  await resendInvitation(props.reviewId, invitationSlug);
-  emit("pollEvents");
-}
-
-function getStatusDisplay(invitation: ReviewInvitation) {
-  let label = "";
-  let variant = "";
-  switch (invitation.accepted) {
-    case true:
-      label = "Accepted";
-      variant = "success";
-      break;
-    case false:
-      label = "Declined";
-      variant = "danger";
-      break;
-    default:
-      label = "Waiting for response";
-      variant = "info";
-      break;
+function sendEmail() {
+  const reviewer = candidateReviewer.value;
+  if (reviewer) {
+    send(
+      () => sendInvitation(props.reviewId, reviewer),
+      "Invitation sent.",
+      "Couldn't send the invitation.",
+      true
+    );
   }
-  return {
-    label,
-    variant,
-  };
+}
+function resendEmail(slug: string) {
+  send(
+    () => resendInvitation(props.reviewId, slug),
+    "Invitation resent.",
+    "Couldn't resend the invitation."
+  );
 }
 </script>
