@@ -28,8 +28,9 @@
 
       <template v-else-if="item.kind === 'feedback'">
         <ReviewAvatar :name="item.feedback.reviewerName" :src="item.feedback.reviewerAvatar" />
-        <article class="review-thread-card">
-          <header>
+        <!-- earlier rounds start collapsed; the header toggles every card -->
+        <details class="review-thread-card" :open="!item.earlier">
+          <summary>
             <strong
               ><a class="review-person" :href="item.feedback.reviewerUrl">{{
                 item.feedback.reviewerName
@@ -52,15 +53,12 @@
               }}
             </span>
             <time :datetime="item.date">{{ formatDate(item.date) }}</time>
-          </header>
+            <i class="fas fa-chevron-down review-thread-chevron" aria-hidden="true"></i>
+          </summary>
           <div class="review-thread-body">
-            <details v-if="item.earlier">
-              <summary>Show feedback</summary>
-              <ReviewCriteria :feedback="item.feedback" />
-            </details>
-            <ReviewCriteria v-else :feedback="item.feedback" />
+            <ReviewCriteria :feedback="item.feedback" />
           </div>
-        </article>
+        </details>
       </template>
 
       <template v-else>

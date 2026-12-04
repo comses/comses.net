@@ -11,17 +11,22 @@
       <small v-if="waitingOn">{{ waitingOn }}</small>
     </header>
     <div class="p-3">
-      <label for="review-letter" class="form-label">Letter to author</label>
+      <label for="review-letter" class="form-label"
+        >Message to author
+        <span class="text-muted">(only sent if you request revisions)</span></label
+      >
       <textarea
         id="review-letter"
         v-model="notesToAuthor"
         :disabled="pending"
         class="form-control"
         rows="5"
-        placeholder="Summarize what the reviewers found and what the author should change"
+        placeholder="Summarize the reviewers' findings and the changes needed"
       ></textarea>
       <details class="mt-2" :open="!!savedNotes.private">
-        <summary><i class="fas fa-lock me-1" aria-hidden="true"></i>Private editor notes</summary>
+        <summary class="text-muted">
+          <i class="fas fa-lock me-1" aria-hidden="true"></i>Private editor notes
+        </summary>
         <label for="review-private" class="visually-hidden">Private editor notes</label>
         <textarea
           id="review-private"
@@ -51,9 +56,11 @@
         <template v-if="decisionFeedback.reviewerSubmitted">
           <ConfirmButton
             class="ms-auto"
+            variant="btn-warning"
+            confirm-variant="btn-warning"
             confirm-label="Yes, request revisions"
             :title="
-              letterReady ? 'Emails the author your letter' : 'Write a letter to the author first'
+              letterReady ? 'Emails the author your message' : 'Write a message to the author first'
             "
             :disabled="pending || !letterReady"
             @confirm="submit('revisions')"
@@ -63,7 +70,7 @@
           <ConfirmButton
             variant="btn-primary"
             confirm-label="Yes, certify"
-            title="Sends the author a certification notice, without your letter"
+            title="Sends the author a certification notice, without your message"
             :disabled="pending"
             @confirm="submit('certify')"
           >

@@ -423,6 +423,10 @@ $review-width: 80rem;
   h2 {
     flex: 1 1 20rem;
     min-width: 0;
+    .badge {
+      margin-left: 0.5rem;
+      vertical-align: middle;
+    }
   }
   h2 a:not(.btn):not(.nav-link) {
     color: $link-color;
@@ -600,7 +604,8 @@ $review-width: 80rem;
   background: $white;
   border: 1px solid $gray-300;
   border-radius: 0.5rem;
-  > header {
+  > header,
+  > summary {
     display: flex;
     flex-wrap: wrap;
     gap: 0.25rem 0.5rem;
@@ -620,11 +625,35 @@ $review-width: 80rem;
   }
 }
 
+details.review-thread-card {
+  > summary {
+    width: auto;
+    color: $gray-600;
+    list-style: none;
+    cursor: pointer;
+    &::-webkit-details-marker {
+      display: none;
+    }
+    &:hover {
+      background: $gray-200;
+    }
+  }
+  &:not([open]) > summary {
+    border-bottom: 0;
+    border-radius: 0.5rem;
+  }
+}
+
+.review-thread-chevron {
+  font-size: 0.75rem;
+  transition: transform 0.15s ease;
+  details:not([open]) > summary > & {
+    transform: rotate(-90deg);
+  }
+}
+
 .review-thread-body {
   padding: 0.75rem 1rem;
-  details[open] > summary {
-    margin-bottom: 0.5rem;
-  }
 }
 
 .review-criteria {
@@ -650,7 +679,8 @@ $review-width: 80rem;
   margin: 1.5rem 0 0 3rem;
   border: 1px solid $review-action;
   border-radius: 0.5rem;
-  > header {
+  > header,
+  > summary {
     display: flex;
     flex-wrap: wrap;
     gap: 0.25rem 1rem;
