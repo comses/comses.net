@@ -2,7 +2,6 @@ import logging
 
 from django import forms
 from django.db import transaction
-from django.forms.utils import ErrorDict
 from django.utils.translation import gettext_lazy as _
 from rest_framework.exceptions import ValidationError
 
@@ -95,70 +94,47 @@ class CheckCharFieldLengthMixin:
         return content
 
 
-class PeerReviewerFeedbackReviewerForm(CheckCharFieldLengthMixin, forms.ModelForm):
-    def clean_recommendation(self):
-        recommendation = self.cleaned_data["recommendation"]
-        if not recommendation:
-            raise forms.ValidationError("Please select a valid recommendation (accept or revise).")
-        return recommendation
+class PeerReviewerFeedbackReviewerForm(forms.ModelForm):
+    """A reviewer's feedback, which can be saved as a draft in any state and is checked once submitted"""
 
-    def clean_narrative_documentation_comments(self):
-        # allow empty comments is narrative documentation is approved (checked)
-        if self.cleaned_data["has_narrative_documentation"]:
-            return self.cleaned_data["narrative_documentation_comments"]
-        return self._check_char_field_has_content(field_name="narrative_documentation_comments")
-
-    def clean_clean_code_comments(self):
-        if self.cleaned_data["has_clean_code"]:
-            return self.cleaned_data["clean_code_comments"]
-        return self._check_char_field_has_content(field_name="clean_code_comments")
-
-    def clean_runnable_comments(self):
-        if self.cleaned_data["is_runnable"]:
-            return self.cleaned_data["runnable_comments"]
-        return self._check_char_field_has_content(field_name="runnable_comments")
+    # each criterion and the comments that must explain it when it isn't met
+    CRITERIA = {
+        "has_narrative_documentation": "narrative_documentation_comments",
+        "has_clean_code": "clean_code_comments",
+        "is_runnable": "runnable_comments",
+    }
+    MIN_COMMENT_LENGTH = 10
 
     def clean(self):
         cleaned_data = super().clean()
-        reviewer_submitted = cleaned_data.get("reviewer_submitted")
-        if reviewer_submitted and cleaned_data.get("recommendation") == ReviewerRecommendation.ACCEPT.name:
-            has_narrative_documentation = cleaned_data["has_narrative_documentation"]
-            has_clean_code = cleaned_data["has_clean_code"]
-            is_runnable = cleaned_data["is_runnable"]
-
-            checklist_errors = []
-            if not has_narrative_documentation:
-                checklist_errors.append(_("Recommended releases must have accompanying narrative documentation."))
-            if not has_clean_code:
-                checklist_errors.append(_("Recommended releases should have clean code."))
-            if not is_runnable:
-                checklist_errors.append(_("Recommended releases must have runnable code."))
-
-            if checklist_errors:
-                raise forms.ValidationError([forms.ValidationError(e) for e in checklist_errors])
-
-        return cleaned_data
-
-    def full_clean(self):
-        self._errors = ErrorDict()
-        if not self.is_bound:  # Stop further processing.
-            return
-        self.cleaned_data = {}
-        # If the form is permitted to be empty, and none of the form data has
-        # changed from the initial data, short circuit any validation.
-        if self.empty_permitted and not self.has_changed():
-            return
-
-        self._clean_fields()
-        if not self.cleaned_data.get("reviewer_submitted", True):
-            self._errors = ErrorDict()
         try:
             self.instance.validate_editable()
         except ValidationError as exc:
-            self.add_error(field=None, error=str(exc.detail[0]))
-        # FIXME: we should not rely on internal marked methods, need to clean this up
-        self._clean_form()
-        self._post_clean()
+            raise forms.ValidationError(str(exc.detail[0])) from exc
+        if cleaned_data.get("reviewer_submitted"):
+            self.validate_submission(cleaned_data)
+        return cleaned_data
+
+    def validate_submission(self, cleaned_data):
+        recommendation = cleaned_data.get("recommendation")
+        if not recommendation:
+            self.add_error("recommendation", "Please select a valid recommendation (accept or revise).")
+        for criterion, comments in self.CRITERIA.items():
+            if not cleaned_data.get(criterion) and len(cleaned_data.get(comments, "")) < self.MIN_COMMENT_LENGTH:
+                verbose_name = PeerReviewerFeedback._meta.get_field(comments).verbose_name
+                self.add_error(
+                    comments, f"Field {verbose_name} must have at least {self.MIN_COMMENT_LENGTH} characters"
+                )
+        if recommendation == ReviewerRecommendation.ACCEPT:
+            checklist_errors = []
+            if not cleaned_data.get("has_narrative_documentation"):
+                checklist_errors.append(_("Recommended releases must have accompanying narrative documentation."))
+            if not cleaned_data.get("has_clean_code"):
+                checklist_errors.append(_("Recommended releases should have clean code."))
+            if not cleaned_data.get("is_runnable"):
+                checklist_errors.append(_("Recommended releases must have runnable code."))
+            for error in checklist_errors:
+                self.add_error(None, error)
 
     @transaction.atomic
     def save(self, commit=True):
