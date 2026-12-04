@@ -1,6 +1,7 @@
 import logging
 
 from django import forms
+from django.core.exceptions import NON_FIELD_ERRORS
 from django.db import transaction
 from django.utils.translation import gettext_lazy as _
 from rest_framework.exceptions import ValidationError
@@ -26,8 +27,18 @@ class PeerReviewInvitationForm(forms.ModelForm):
     def clean(self):
         data = super().clean()
         review = data.get("review")
+        reviewer = data.get("reviewer")
         if review and (review.closed or review.is_complete):
             raise forms.ValidationError("This peer review is closed or complete.")
+        if (
+            review
+            and reviewer
+            and (
+                reviewer.member_profile_id == review.submitter_id
+                or reviewer.member_profile.user_id == review.codebase_release.submitter_id
+            )
+        ):
+            raise forms.ValidationError("Authors can't review their own models.")
         return data
 
     @transaction.atomic
@@ -44,6 +55,11 @@ class PeerReviewInvitationForm(forms.ModelForm):
             "candidate_reviewer",
             "reviewer",
         ]
+        error_messages = {
+            NON_FIELD_ERRORS: {
+                "unique_together": "This reviewer has already been invited. Resend the invitation instead."
+            }
+        }
 
 
 class PeerReviewInvitationReplyForm(forms.ModelForm):
