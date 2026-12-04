@@ -163,7 +163,11 @@
       </div>
     </section>
     <section
-      v-else-if="role === 'author' && workspace.review.status === 'complete'"
+      v-else-if="
+        role === 'author' &&
+        workspace.review.status === 'complete' &&
+        (workspace.review.publishUrl || workspace.review.published)
+      "
       class="review-composer"
       aria-labelledby="certified-heading"
     >
@@ -201,7 +205,8 @@ import ReviewReply from "@/components/ReviewReply.vue";
 import ReviewStatusBadge from "@/components/ReviewStatusBadge.vue";
 import ReviewThread from "@/components/ReviewThread.vue";
 import {
-  errorText,
+  errorMessage,
+  requireOk,
   useReviewWorkspaceAPI,
   type ReviewRole,
   type ReviewWorkspaceResponse,
@@ -212,7 +217,6 @@ const emit = defineEmits<{ changed: []; "dirty-change": [dirty: boolean] }>();
 const { retrieve, withdraw } = useReviewWorkspaceAPI();
 const workspace = ref<ReviewWorkspaceResponse | null>(null);
 const loading = ref(true);
-// missing, or not part of this role's reviews
 const unavailable = ref(false);
 let requestId = 0;
 
@@ -228,7 +232,6 @@ const mailSubject = computed(() =>
   encodeURIComponent(`Peer review of ${review.value?.title ?? "a model"}`)
 );
 
-// anonymous reviewers, for the author
 const reviewerStates = {
   submitted: { text: "Submitted feedback", icon: "fa-check" },
   reviewing: { text: "Reviewing", icon: "fa-hourglass-half" },
@@ -270,12 +273,9 @@ async function withdrawRequest() {
   withdrawing.value = true;
   withdrawError.value = "";
   try {
-    const response = await withdraw(props.reviewId);
-    if (response.status >= 400) throw new Error(errorText(response.data, ""));
-    updated(response.data);
+    updated(requireOk(await withdraw(props.reviewId)));
   } catch (err) {
-    withdrawError.value =
-      err instanceof Error && err.message ? err.message : "Couldn't withdraw the request.";
+    withdrawError.value = errorMessage(err, "Couldn't withdraw the request.");
   } finally {
     withdrawing.value = false;
   }

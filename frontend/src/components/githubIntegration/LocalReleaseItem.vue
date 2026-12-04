@@ -62,12 +62,9 @@ const editHref = computed(() =>
 );
 
 // a release keeps its under review status after its review is closed
-const reviewClosed = computed(
-  () => props.release.status.toLowerCase() === "under_review" && !props.release.reviewStatus
-);
-const underReview = computed(
-  () => props.release.status.toLowerCase() === "under_review" && !reviewClosed.value
-);
+const isUnderReviewStatus = computed(() => props.release.status.toLowerCase() === "under_review");
+const reviewClosed = computed(() => isUnderReviewStatus.value && !props.release.reviewStatus);
+const underReview = computed(() => isUnderReviewStatus.value && !reviewClosed.value);
 
 const tooltipTitle = computed(() => {
   if (underReview.value) {

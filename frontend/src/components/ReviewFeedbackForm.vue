@@ -114,6 +114,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import ConfirmButton from "@/components/ConfirmButton.vue";
 import {
   criteria,
+  errorMessage,
   errorText,
   useReviewWorkspaceAPI,
   type FeedbackForm,
@@ -174,7 +175,6 @@ async function save(submit: boolean) {
       reviewerSubmitted: submit,
     });
     if (response.status >= 400) {
-      // errors on the form's own fields show beside them, the rest above the buttons
       const data = response.data;
       if (data && typeof data === "object" && !Array.isArray(data)) {
         const known = Object.keys(form.value);
@@ -196,8 +196,7 @@ async function save(submit: boolean) {
     if (!submit) notice.value = { kind: "success", text: "Draft saved." };
     emit("updated", response.data);
   } catch (err) {
-    const text = err instanceof Error && err.message ? err.message : "Couldn't save your review.";
-    notice.value = { kind: "error", text };
+    notice.value = { kind: "error", text: errorMessage(err, "Couldn't save your review.") };
   } finally {
     pending.value = false;
   }

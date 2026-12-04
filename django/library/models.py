@@ -2571,11 +2571,9 @@ def _count(queryset, group_by, field="pk"):
 
 
 class PeerReviewQuerySet(models.QuerySet):
-    # needs_action comes from for_role()
     QUEUES = {
         "attention": Q(closed=False, needs_action=True),
         "in_progress": Q(closed=False, needs_action=False) & ~Q(status=ReviewStatus.COMPLETE),
-        # authors and reviewers see their attention and in-progress reviews together
         "open": Q(closed=False) & ~Q(status=ReviewStatus.COMPLETE),
         "completed": Q(closed=False, status=ReviewStatus.COMPLETE),
         "closed": Q(closed=True),
@@ -2634,7 +2632,6 @@ class PeerReviewQuerySet(models.QuerySet):
             ),
             last_activity=models.functions.Coalesce(models.Subquery(events.values("date_created")[:1]), "date_created"),
         ).annotate(
-            # nobody has accepted or is still deciding, and nothing has happened for too long
             reviewers_overdue=models.ExpressionWrapper(
                 Q(
                     status=ReviewStatus.AWAITING_REVIEWER_FEEDBACK,
@@ -2667,7 +2664,7 @@ class PeerReviewQuerySet(models.QuerySet):
         )
 
     def search(self, query, fields=None):
-        """Match every word of the query; editors search titles, authors and reviewers, others titles only"""
+        """Match every word of the query across the given fields (or titles, authors, and reviewers by default)."""
         fields = fields or (
             "codebase_release__codebase__title",
             "codebase_release__codebase__identifier",
@@ -3146,6 +3143,10 @@ class PeerReviewInvitation(models.Model):
     def is_feedback_overdue(self):
         due = self.feedback_due_date
         return due is not None and timezone.now() > due
+
+    @property
+    def reviewer_profile(self):
+        return self.reviewer.member_profile if self.reviewer else self.candidate_reviewer
 
     @property
     def reviewer_email(self):

@@ -51,7 +51,8 @@
 import { ref } from "vue";
 import ConfirmButton from "@/components/ConfirmButton.vue";
 import {
-  errorText,
+  errorMessage,
+  requireOk,
   useReviewWorkspaceAPI,
   type OwnInvitation,
   type ReviewWorkspaceResponse,
@@ -69,11 +70,9 @@ async function reply(accepted: boolean) {
   pending.value = true;
   error.value = "";
   try {
-    const response = await api.reply(props.reviewId, accepted);
-    if (response.status >= 400) throw new Error(errorText(response.data, ""));
-    emit("updated", response.data);
+    emit("updated", requireOk(await api.reply(props.reviewId, accepted)));
   } catch (err) {
-    error.value = err instanceof Error && err.message ? err.message : "Couldn't send your reply.";
+    error.value = errorMessage(err, "Couldn't send your reply.");
   } finally {
     pending.value = false;
   }

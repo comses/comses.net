@@ -171,6 +171,7 @@ import ReviewStatusBadge from "@/components/ReviewStatusBadge.vue";
 import ReviewerSignup from "@/components/ReviewerSignup.vue";
 import ReviewWorkspace from "@/components/ReviewWorkspace.vue";
 import {
+  requireOk,
   useReviewWorkspaceAPI,
   type ReviewRole,
   type ReviewSummary,
@@ -178,26 +179,23 @@ import {
 } from "@/composables/api/reviewWorkspace";
 import { daysSince, formatDate } from "@/util";
 
-// joinProfileId is set when the reviewer view opens for someone who doesn't review yet
 const props = defineProps<{ role: ReviewRole; joinProfileId?: number }>();
 const joined = ref(false);
 
-const finished = [
+const openQueue = { value: "open", key: "open", label: "Open" } as const;
+const editorQueues = [
+  { value: "attention", key: "attention", label: "Needs attention" },
+  { value: "in_progress", key: "inProgress", label: "In progress" },
+] as const;
+const finishedQueues = [
   { value: "completed", key: "completed", label: "Completed" },
   { value: "closed", key: "closed", label: "Closed" },
   { value: "all", key: "all", label: "All" },
 ] as const;
-// editors also split open reviews by whose turn it is; authors and reviewers have few, mostly waiting on others
 const queues =
   props.role === "editor"
-    ? ([
-        { value: "open", key: "open", label: "Open" },
-        { value: "attention", key: "attention", label: "Needs attention" },
-        { value: "in_progress", key: "inProgress", label: "In progress" },
-        ...finished,
-      ] as const)
-    : ([{ value: "open", key: "open", label: "Open" }, ...finished] as const);
-// everyone starts on their open reviews, with those waiting on them first
+    ? [openQueue, ...editorQueues, ...finishedQueues]
+    : [openQueue, ...finishedQueues];
 const defaultQueue = "open";
 const orders = [
   { value: "waiting", label: "Waiting longest" },
@@ -221,7 +219,6 @@ const dirty = ref(false);
 let requestId = 0;
 let currentUrl = window.location.href;
 
-// the list is wide until a review opens, unless it was widened or narrowed by hand
 const widened = ref<boolean | null>(null);
 const wide = computed(() => widened.value ?? !selectedSlug.value);
 
@@ -280,7 +277,6 @@ function selectReview(slug: string) {
   selectedSlug.value = slug;
   writeUrl();
 }
-// the open review stays open while the list changes around it
 function updateList(apply: () => void) {
   apply();
   writeUrl();
@@ -328,10 +324,8 @@ async function refreshList() {
       order_by: orderBy.value,
     });
     if (id !== requestId) return;
-    if (response.status >= 400) throw new Error("Request failed");
-    const data = response.data as ReviewListResponse;
+    const data = requireOk(response) as ReviewListResponse;
     reviews.value = data.results;
-    // a review opened from a link may sit further down the list
     nextTick(() => rows.value?.querySelector(".active")?.scrollIntoView({ block: "nearest" }));
     queueCounts.value = data.queueCounts;
     page.value = data.page;

@@ -24,9 +24,9 @@ from .serializers import (
     PeerReviewSummarySerializer,
 )
 
-ROLES = ("editor", "reviewer", "author")
-# the hub's tab for each role
 VIEWS = {"editor": "editorial", "reviewer": "assigned", "author": "submissions"}
+ROLES = tuple(VIEWS)
+ROLES_BY_VIEW = {view: role for role, view in VIEWS.items()}
 
 DECISIONS = {
     PeerReviewEvent.REVISIONS_REQUESTED.name,
@@ -124,11 +124,7 @@ def link_events(events, feedback, invitations):
     username in its message.
     Returns {event id: {"feedback": PeerReviewerFeedback, "invitation": PeerReviewInvitation}}.
     """
-    by_username = {
-        invitation.reviewer.member_profile.user.username: invitation
-        for invitation in invitations
-        if invitation.reviewer
-    }
+    by_username = {invitation.reviewer_profile.user.username: invitation for invitation in invitations}
     unclaimed = sorted(
         (item for item in feedback if item.reviewer_submitted),
         key=lambda item: item.date_created,
@@ -144,8 +140,7 @@ def link_events(events, feedback, invitations):
             written = [
                 item
                 for item in unclaimed
-                if item.invitation.reviewer
-                and item.invitation.reviewer.member_profile_id == event.author_id
+                if item.invitation.reviewer_profile.pk == event.author_id
                 and item.date_created <= event.date_created
             ]
             if written:
@@ -170,11 +165,15 @@ def review_workspace(review, role, request):
     """One review as a thread of events and feedback, limited to what the role may see.
     The review comes from role_reviews()"""
     own = review.own_invitations[0] if role == "reviewer" else None
-    invitations = list(review.invitation_set.select_related("reviewer__member_profile__user"))
+    invitations = list(
+        review.invitation_set.select_related("reviewer__member_profile__user", "candidate_reviewer__user")
+    )
     feedback = list(
         PeerReviewerFeedback.objects.for_review(review).select_related(
             "invitation__reviewer__member_profile__user",
             "invitation__reviewer__member_profile__picture",
+            "invitation__candidate_reviewer__user",
+            "invitation__candidate_reviewer__picture",
             "invitation__review",
         )
     )
@@ -253,8 +252,8 @@ def _thread_event(event, link, role, review, own, shown):
         "date_created": event.date_created,
         "action": event.action,
         **_actor(event, role, review),
-        "subject": (invitation.reviewer.member_profile.name if invitation and role != "author" else None),
-        "subject_url": (invitation.reviewer.member_profile.profile_url if invitation and role != "author" else None),
+        "subject": (invitation.reviewer_profile.name if invitation and role != "author" else None),
+        "subject_url": (invitation.reviewer_profile.profile_url if invitation and role != "author" else None),
         # the author's summary of changes is for everyone; a reason for closing is for editors
         "note": (event.note if is_editor or event.action == PeerReviewEvent.AUTHOR_RESUBMITTED.name else ""),
         "feedback": (
@@ -296,7 +295,6 @@ def _own_invitation(invitation, review):
         "can_reply": active and invitation.accepted is not True and not invitation.is_expired,
         "due": due,
         "overdue": invitation.is_feedback_overdue,
-        # feedback is only drafted while it's owed
         "draft": invitation.current_feedback.pk if due else None,
         "editor_name": invitation.editor.name,
         "editor_url": invitation.editor.profile_url,

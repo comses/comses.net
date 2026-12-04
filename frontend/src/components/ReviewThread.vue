@@ -28,11 +28,10 @@
 
       <template v-else-if="item.kind === 'feedback'">
         <ReviewAvatar :name="item.feedback.reviewerName" :src="item.feedback.reviewerAvatar" />
-        <!-- earlier rounds start collapsed; the header toggles every card -->
         <details class="review-thread-card" :open="!item.earlier">
           <summary>
             <strong
-              ><a class="review-person" :href="item.feedback.reviewerUrl">{{
+              ><a class="review-person" :href="item.feedback.reviewerUrl || undefined">{{
                 item.feedback.reviewerName
               }}</a></strong
             >
@@ -99,7 +98,6 @@ import {
 } from "@/composables/api/reviewWorkspace";
 import { formatDate } from "@/util";
 
-// the server has already left out what this person may not see
 const props = defineProps<{
   review: ReviewSummary;
   events: ThreadEvent[];
@@ -133,7 +131,6 @@ type Item = { key: string; date: string } & (
 const recommendations = { accept: "Recommends acceptance", revise: "Recommends revisions" };
 const recommendationTones = { accept: "bg-success", revise: "bg-warning text-dark" };
 
-// short sentences for events that need no card, worded after "<actor> ..."
 const lines: Record<string, { icon: string; text: string }> = {
   INVITATION_SENT: { icon: "fa-envelope", text: "invited" },
   INVITATION_RESENT: { icon: "fa-envelope", text: "resent the invitation to" },
@@ -203,7 +200,7 @@ const items = computed(() => {
       });
     }
   }
-  // feedback submitted before the event log existed has no event to sit beside
+  // legacy feedback submitted before the event log existed
   for (const item of props.feedback) {
     if (item.reviewerSubmitted && !shown.has(item.id)) {
       result.push({

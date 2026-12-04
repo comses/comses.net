@@ -86,11 +86,14 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import ConfirmButton from "@/components/ConfirmButton.vue";
 import {
-  errorText,
+  errorMessage,
+  requireOk,
   useReviewWorkspaceAPI,
   type ReviewDecision,
   type ReviewWorkspaceResponse,
 } from "@/composables/api/reviewWorkspace";
+
+const MIN_LETTER_LENGTH = 10;
 
 const props = defineProps<{ reviewId: string; workspace: ReviewWorkspaceResponse }>();
 const emit = defineEmits<{
@@ -101,15 +104,13 @@ const { decide } = useReviewWorkspaceAPI();
 const pending = ref(false);
 const notice = ref<{ kind: "error" | "success"; text: string } | null>(null);
 const notesToAuthor = ref("");
-// the server asks for at least this much explanation
-const letterReady = computed(() => notesToAuthor.value.trim().length >= 10);
+const letterReady = computed(() => notesToAuthor.value.trim().length >= MIN_LETTER_LENGTH);
 const privateEditorNotes = ref("");
 const savedNotes = ref({ author: "", private: "" });
 const responseFeedbackId = ref<number | null>(null);
 
 const currentFeedback = computed(() => props.workspace.feedback.filter(item => item.isCurrent));
-// the response is saved on one of this round's feedback, preferring submitted feedback and
-// feedback that already holds a draft
+// prefer submitted feedback, then feedback that already holds a draft
 const decisionFeedback = computed(() => {
   const current = currentFeedback.value;
   const hasSubmitted = current.some(item => item.reviewerSubmitted);
@@ -136,7 +137,6 @@ const waitingOn = computed(() => {
   if (names.length === 1) return `${names[0]} hasn't submitted yet`;
   return `${names.slice(0, -1).join(", ")} and ${names.at(-1)} haven't submitted yet`;
 });
-// a hidden composer, as on a closed review, has nothing to lose
 const dirty = computed(
   () =>
     editable.value &&
@@ -174,22 +174,21 @@ async function submit(action: ReviewDecision["action"]) {
   pending.value = true;
   notice.value = null;
   try {
-    const response = await decide(props.reviewId, {
-      action,
-      feedbackId: decisionFeedback.value?.id,
-      notesToAuthor: notesToAuthor.value,
-      privateEditorNotes: privateEditorNotes.value,
-    });
-    if (response.status >= 400) throw new Error(errorText(response.data, ""));
+    const data = requireOk(
+      await decide(props.reviewId, {
+        action,
+        feedbackId: decisionFeedback.value?.id,
+        notesToAuthor: notesToAuthor.value,
+        privateEditorNotes: privateEditorNotes.value,
+      })
+    );
     emit("dirty-change", false);
-    emit("updated", response.data);
-    // read the saved notes back once the new workspace reaches this component
+    emit("updated", data);
     await nextTick();
     resetNotes();
     if (action === "draft") notice.value = { kind: "success", text: "Draft saved." };
   } catch (err) {
-    const text = err instanceof Error && err.message ? err.message : "Couldn't update the review.";
-    notice.value = { kind: "error", text };
+    notice.value = { kind: "error", text: errorMessage(err, "Couldn't update the review.") };
   } finally {
     pending.value = false;
   }

@@ -1,7 +1,6 @@
 $review-rule: $gray-200;
 $review-action: $button-color-primary;
 $review-private: #6f42c1;
-// the review apps are wider than the site's container, and centered like it
 $review-width: 80rem;
 
 .review-introduction {
@@ -41,7 +40,6 @@ $review-width: 80rem;
   .page {
     padding: 0;
   }
-  // the lists have no inner padding, so their dividers meet each other and the app's edges
   .page > .container {
     max-width: $review-width;
     padding: 0;
@@ -57,7 +55,6 @@ $review-width: 80rem;
     color: $gray-700;
     text-decoration: underline;
     text-underline-offset: 3px;
-    // people's names read as names and link to their profiles
     &.review-person {
       color: inherit;
       text-decoration: none;
@@ -197,7 +194,6 @@ $review-width: 80rem;
   font-weight: 400;
 }
 
-// marks reviews waiting on this user, like an unread message
 .review-attention-dot {
   flex-shrink: 0;
   width: 0.5rem;
@@ -206,7 +202,6 @@ $review-width: 80rem;
   border-radius: 50%;
 }
 
-// sits right above the rows it orders
 .review-list-sortbar {
   padding: 0.25rem 0.5rem;
   border-bottom: 1px solid $review-rule;
@@ -234,7 +229,6 @@ $review-width: 80rem;
   &[aria-busy="true"] {
     opacity: 0.6;
   }
-  // the footer's rule closes the list
   > li:last-child,
   > li:last-child > .review-list-row {
     border-bottom: 0;
@@ -257,7 +251,6 @@ $review-width: 80rem;
   &:hover {
     background: $gray-100;
   }
-  // the open review, kept neutral so green stays for what needs doing
   &.active {
     background: mix($gray-100, $gray-200);
     box-shadow: inset 3px 0 $gray-600;
@@ -347,7 +340,6 @@ $review-width: 80rem;
   color: $gray-600;
   font-size: 0.8125rem;
   border-top: 1px solid $review-rule;
-  // widening only matters beside an open item
   .review-list-widen {
     padding: 0.25rem 0.5rem;
     color: $gray-600;
@@ -358,7 +350,6 @@ $review-width: 80rem;
       visibility: hidden;
     }
   }
-  // a page button with nowhere to go is filled in, not outlined
   .btn:disabled {
     color: $gray-500;
     background: $gray-200;
@@ -395,7 +386,6 @@ $review-width: 80rem;
   font-size: 3rem;
 }
 
-// where the open review will be
 .review-list-placeholder {
   display: flex;
   flex: 1;
@@ -428,20 +418,10 @@ $review-width: 80rem;
 
 // workspace
 
-// its rule runs out to the rail and the app's edge
 .review-workspace-header {
   margin: 0 calc(-1 * var(--review-gutter, 0px)) 1.5rem;
   padding: 1.25rem var(--review-gutter, 0px) 1rem;
   border-bottom: 1px solid $review-rule;
-  h2 {
-    margin-bottom: 0.5rem;
-    font-size: 1.5rem;
-    font-weight: 600;
-    .badge {
-      font-size: 0.875rem;
-      vertical-align: middle;
-    }
-  }
 }
 
 .review-workspace-title {
@@ -453,8 +433,12 @@ $review-width: 80rem;
   h2 {
     flex: 1 1 20rem;
     min-width: 0;
+    margin-bottom: 0.5rem;
+    font-size: 1.5rem;
+    font-weight: 600;
     .badge {
       margin-left: 0.5rem;
+      font-size: 0.875rem;
       vertical-align: middle;
     }
   }
@@ -475,7 +459,6 @@ $review-width: 80rem;
 }
 
 .review-people {
-  // its rule runs out to the rail and the app's edge, like the header's
   margin: 1rem calc(-1 * var(--review-gutter, 0px)) 0;
   padding: 0.75rem var(--review-gutter, 0px) 0;
   border-top: 1px solid $review-rule;
@@ -544,7 +527,6 @@ $review-width: 80rem;
   background: $gray-100;
 }
 
-// a vertical rule joins events and cards, like an issue thread
 .review-thread {
   position: relative;
   &::before {
@@ -709,8 +691,7 @@ details.review-thread-card {
   margin: 1.5rem 0 0 3rem;
   border: 1px solid $review-action;
   border-radius: 0.5rem;
-  > header,
-  > summary {
+  > header {
     display: flex;
     flex-wrap: wrap;
     gap: 0.25rem 1rem;
@@ -822,7 +803,6 @@ p.reviewer-row-notes {
   border-left: 2px solid $review-rule;
 }
 
-// once the window is wider than the app, its sides close off the dividers
 @media (min-width: $review-width) {
   .review-app {
     border-right: 1px solid $review-rule;
@@ -830,7 +810,7 @@ p.reviewer-row-notes {
   }
 }
 
-// on large screens the lists fill the viewport, and the list and the open item scroll independently
+// on large screens, list and workspace scroll independently
 @include media-breakpoint-up(lg) {
   body.review-layout {
     display: flex;
@@ -847,16 +827,15 @@ p.reviewer-row-notes {
       margin-top: 0;
     }
     .review-page,
+    .review-page .page,
     .review-page .page > .container {
       display: flex;
       flex: 1;
-      flex-direction: column;
       min-height: 0;
     }
-    .review-page .page {
-      display: flex;
-      flex: 1;
-      min-height: 0;
+    .review-page,
+    .review-page .page > .container {
+      flex-direction: column;
     }
     .review-app {
       flex: 1;
