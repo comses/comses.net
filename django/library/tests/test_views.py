@@ -1136,6 +1136,24 @@ class PeerReviewInvitationTestCase(ReviewSetup, ResponseStatusCodesMixin, TestCa
         invitation = self.review.invitation_set.get(reviewer=reviewer)
         self.assertEqual(invitation.candidate_reviewer_id, candidate.member_profile.pk)
 
+    def test_cannot_invite_the_author_or_invite_twice(self):
+        assign_perm("library.change_peerreview", self.editor.user)
+        self.client.force_login(self.editor.user)
+        author = PeerReviewer.objects.create(member_profile=self.submitter.member_profile)
+        release_author_user = self.user_factory.create(username="release-author")
+        release_author = PeerReviewer.objects.create(member_profile=release_author_user.member_profile)
+        self.review.codebase_release.submitter = release_author_user
+        self.review.codebase_release.save(update_fields=["submitter"])
+        for reviewer in (author, release_author, self.reviewer):
+            response = self.client.post(
+                f"/reviews/{self.review.slug}/editor/invitations/send_invitation/",
+                json.dumps({"id": reviewer.pk}),
+                content_type="application/json",
+                HTTP_ACCEPT="application/json",
+            )
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.review.invitation_set.count(), 1)
+
     def test_closed_review_rejects_resends_and_invitation_responses(self):
         assign_perm("library.change_peerreview", self.editor.user)
         self.client.force_login(self.editor.user)

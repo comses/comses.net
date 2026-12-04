@@ -323,7 +323,7 @@ class PeerReviewInvitationViewSet(viewsets.ReadOnlyModelViewSet):
             invitation.send_candidate_reviewer_email()
             return Response(status=status.HTTP_200_OK)
         else:
-            return Response(status=status.HTTP_400_BAD_REQUEST, data=form.errors)
+            return Response(status=status.HTTP_400_BAD_REQUEST, data={"non_field_errors": form.non_field_errors()})
 
     @transaction.atomic
     @action(detail=True, methods=["post"])
