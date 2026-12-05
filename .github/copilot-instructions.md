@@ -31,8 +31,8 @@ Docker Compose.
 - **Blocking** — must be resolved before merge: archival integrity violations, permission bypasses, publication
   workflow correctness issues, unsafe migrations on published-release models, raw SQL or unsanitized input reaching
   model/business logic.
-- **Major** — should be addressed before merge: missing tests for behavior changes, missing idempotency protections in
-  publication/metadata tasks, validation placed outside the serializer/form layer.
+- **Major** — should be addressed before merge: a concrete gap in coverage for a critical workflow, missing idempotency
+  protections in publication/metadata tasks, validation placed outside the serializer/form layer.
 - **Minor** — informational or follow-up: non-semantic commit messages, small maintainability concerns (inline ORM
   queries, logic in views), style deviations inconsistent with surrounding code.
 
@@ -108,13 +108,10 @@ Validation and sanitization must occur at the serializer or form layer before re
 
 ### 8. Test Coverage — Major
 
-Flag PRs where the diff changes behavior but does not include corresponding test additions or updates, specifically for:
-- Published-release transitions, permission checks, or metadata output
-- Bug fixes lacking a regression test
-- Nontrivial query logic in a manager or composable lacking unit test coverage
-
-The test runner is `make test TEST_ARGS=<dotted.test.path>`. Base this on what is visible in the diff; do not assert
-that a runnable test is missing if the relevant test files are not part of the change.
+Use the [testing expectations in AGENTS.md](../AGENTS.md#testing-expectations). Consider existing coverage and manual
+end-to-end checks. Request a test only when you can describe a specific failure that could still pass the
+suite and explain the consequence. For example, a test that checks only the HTTP status could pass even if retrying
+publication assigns a second DOI. Existing coverage can be sufficient even when the PR touches no test files.
 
 ## Key Locations
 

@@ -399,7 +399,7 @@ class RestoreProtocolTests(TestCase):
                 side_effect=lambda *args, **kwargs: events.append("extract"),
             ),
             patch(
-                "curator.invoke_tasks.borg._restore_database",
+                "curator.invoke_tasks.borg.db.restore_from_dump",
                 side_effect=lambda *args, **kwargs: events.append("database"),
             ),
             patch.object(ctx, "run", side_effect=lambda *args, **kwargs: events.append("migrate")),
