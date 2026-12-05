@@ -1,4 +1,9 @@
-from rest_framework.renderers import TemplateHTMLRenderer
+from rest_framework.renderers import JSONRenderer, TemplateHTMLRenderer
+
+
+class CodeMetaRenderer(JSONRenderer):
+    media_type = "application/ld+json"
+    format = "jsonld"
 
 
 class RootContextHTMLRenderer(TemplateHTMLRenderer):
