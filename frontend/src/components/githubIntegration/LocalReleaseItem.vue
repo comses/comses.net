@@ -10,9 +10,8 @@
             <i class="fas fa-lock"></i> Private
           </span>
         </h6>
-        <span v-if="release.status.toLowerCase() === 'under_review'" class="badge bg-danger"
-          >Under Review</span
-        >
+        <span v-if="underReview" class="badge bg-danger">Under Review</span>
+        <span v-else-if="reviewClosed" class="badge bg-gray">Review closed</span>
       </div>
       <div class="text-muted small">
         <span v-if="!release.live">
@@ -62,8 +61,13 @@ const editHref = computed(() =>
   editUrl(props.release.codebase.identifier, props.release.versionNumber)
 );
 
+// a release keeps its under review status after its review is closed
+const isUnderReviewStatus = computed(() => props.release.status.toLowerCase() === "under_review");
+const reviewClosed = computed(() => isUnderReviewStatus.value && !props.release.reviewStatus);
+const underReview = computed(() => isUnderReviewStatus.value && !reviewClosed.value);
+
 const tooltipTitle = computed(() => {
-  if (props.release.status.toLowerCase() === "under_review") {
+  if (underReview.value) {
     return "Releases being reviewed must remain unpublished until complete. If revisions are requested, you will need to update the GitHub release tag (see tutorial for help), reimport, and then notify reviewers.";
   }
   return "Releases imported from GitHub will be unpublished until you verify and correct metadata and file categorization. Afterwards, you can publish OR request peer review.";

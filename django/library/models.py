@@ -22,7 +22,7 @@ from django.contrib.postgres.fields import ArrayField
 from django.core.files.images import ImageFile
 from django.core.files.storage import FileSystemStorage
 from django.db import IntegrityError, models, transaction
-from django.db.models import Prefetch, Q, Count, Max
+from django.db.models import Prefetch, Q, Count
 from django.utils.functional import cached_property
 from django.urls import reverse
 from django.utils import timezone
@@ -491,31 +491,6 @@ class CodebaseQuerySet(models.QuerySet):
                 to_attr="_published_releases_with_contributors",
             )
         return codebase_qs.prefetch_related(release_prefetch)
-
-    def with_reviews(self, reviews):
-        return (
-            self.filter(releases__review__in=reviews)
-            .prefetch_related(
-                Prefetch(
-                    "releases",
-                    queryset=CodebaseRelease.objects.filter(review__in=reviews)
-                    .select_related("review")
-                    .annotate(
-                        n_accepted_invites=Count(
-                            "review__invitation_set",
-                            filter=Q(review__invitation_set__accepted=True),
-                        )
-                    ),
-                )
-            )
-            .annotate(
-                min_n_accepted_invites=Count(
-                    "releases__review__invitation_set",
-                    filter=Q(releases__review__invitation_set__accepted=True),
-                )
-            )
-            .annotate(max_last_modified=Max("releases__review__last_modified"))
-        )
 
     def with_doi(self, **kwargs):
         return self.exclude(Q(doi__isnull=True) | Q(doi=""), **kwargs)
@@ -1927,7 +1902,7 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         review = self.get_review()
         if review:
             return review.get_simplified_status_display()
-        return "Unreviewed"
+        return "Review closed" if self.is_review_closed else "Unreviewed"
 
     def get_review_download_url(self):
         if not self.share_uuid:
@@ -2220,6 +2195,11 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         return self.status == self.Status.REVIEW_COMPLETE
 
     @property
+    def is_review_closed(self):
+        """Still marked under review, but its review was closed, so nothing is reviewing it"""
+        return self.is_under_review and self.get_review() is None
+
+    @property
     def live(self):
         return self.is_published
 
@@ -2229,9 +2209,13 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         return not self.live and not self.is_review_complete
 
     def get_status_display(self):
+        if self.is_review_closed:
+            return _("Review closed")
         return self.Status(self.status).label
 
     def get_status_color(self):
+        if self.is_review_closed:
+            return "gray"
         COLOR_MAP = {
             self.Status.DRAFT: "warning",
             self.Status.UNPUBLISHED: "gray",
@@ -2580,7 +2564,25 @@ class PeerReviewEvent(models.TextChoices):
     REVIEW_REOPENED = "review_reopened", _("Peer review was reopened")
 
 
+def _count(queryset, group_by, field="pk"):
+    """Count a correlated subquery's rows on their own, so several counts can't multiply through joins"""
+    counted = queryset.order_by().values(group_by).annotate(n=Count(field, distinct=True)).values("n")
+    return models.functions.Coalesce(models.Subquery(counted, output_field=models.IntegerField()), 0)
+
+
 class PeerReviewQuerySet(models.QuerySet):
+    QUEUES = {
+        "attention": Q(closed=False, needs_action=True),
+        "in_progress": Q(closed=False, needs_action=False) & ~Q(status=ReviewStatus.COMPLETE),
+        "open": Q(closed=False) & ~Q(status=ReviewStatus.COMPLETE),
+        "completed": Q(closed=False, status=ReviewStatus.COMPLETE),
+        "closed": Q(closed=True),
+        "all": Q(),
+    }
+
+    def submitted_by(self, user):
+        return self.filter(Q(submitter__user=user) | Q(codebase_release__submitter=user))
+
     # Does not seem to be in use currently, move this to PeerReviewerViewSet when implementing fully
     def find_candidate_reviewers(self, query=None):
         # TODO: return a MemberProfile queryset annotated with number of invitations, accepted invitations, and completed
@@ -2601,31 +2603,125 @@ class PeerReviewQuerySet(models.QuerySet):
             return get_search_queryset({"query": query}, queryset)
         return queryset
 
-    def review_open(self, **kwargs):
-        return self.filter(closed=False, **kwargs)
+    def with_progress(self):
+        """Annotate invitation counts, overdue work, last activity and whether an editor needs to act,
+        which for_role(), in_queue() and PeerReviewSummarySerializer rely on"""
+        now = timezone.now()
+        invitations = PeerReviewInvitation.objects.filter(review=models.OuterRef("pk"))
+        current_round = invitations.with_current_round()
+        unsubmitted = Q(latest_submitted=False) | Q(latest_submitted__isnull=True)
+        feedback_cutoff = now - timedelta(days=settings.PEER_REVIEW_FEEDBACK_DUE_DAYS)
+        expiration_cutoff = now - timedelta(days=settings.PEER_REVIEW_INVITATION_EXPIRATION)
+        events = PeerReviewEventLog.objects.filter(review=models.OuterRef("pk")).order_by("-date_created")
+        revisions_requested = events.filter(action=PeerReviewEvent.REVISIONS_REQUESTED.name)
+        queryset = self.annotate(
+            accepted_count=_count(invitations.filter(accepted=True), "review"),
+            pending_count=_count(
+                invitations.filter(accepted__isnull=True, date_sent__gte=expiration_cutoff),
+                "review",
+            ),
+            submitted_count=_count(current_round.filter(accepted=True, latest_submitted=True), "review"),
+            overdue_feedback_count=_count(
+                current_round.filter(unsubmitted, accepted=True, round_started__lt=feedback_cutoff),
+                "review",
+            ),
+            # older reviews may predate the event log
+            revisions_requested_at=models.functions.Coalesce(
+                models.Subquery(revisions_requested.values("date_created")[:1]),
+                "last_modified",
+            ),
+            last_activity=models.functions.Coalesce(models.Subquery(events.values("date_created")[:1]), "date_created"),
+        ).annotate(
+            reviewers_overdue=models.ExpressionWrapper(
+                Q(
+                    status=ReviewStatus.AWAITING_REVIEWER_FEEDBACK,
+                    accepted_count=0,
+                    pending_count=0,
+                    last_activity__lt=now - timedelta(days=settings.PEER_REVIEW_REVIEWERS_DUE_DAYS),
+                ),
+                output_field=models.BooleanField(),
+            ),
+            revisions_overdue=models.ExpressionWrapper(
+                Q(
+                    status=ReviewStatus.AWAITING_AUTHOR_CHANGES,
+                    revisions_requested_at__lt=now - timedelta(days=settings.PEER_REVIEW_REVISIONS_DUE_DAYS),
+                ),
+                output_field=models.BooleanField(),
+            ),
+        )
+        awaiting_reviewers = Q(status=ReviewStatus.AWAITING_REVIEWER_FEEDBACK)
+        no_reviewers = Q(accepted_count=0, pending_count=0)
+        return queryset.annotate(
+            needs_editor=models.ExpressionWrapper(
+                Q(closed=False)
+                & (
+                    Q(status=ReviewStatus.AWAITING_EDITOR_FEEDBACK)
+                    | (awaiting_reviewers & (no_reviewers | Q(overdue_feedback_count__gt=0)))
+                    | Q(revisions_overdue=True)
+                ),
+                output_field=models.BooleanField(),
+            )
+        )
 
-    def requires_editor_input(self):
-        return self.annotate(
-            n_accepted_invites=Count("invitation_set", filter=Q(invitation_set__accepted=True))
-        ).filter(Q(n_accepted_invites=0) | Q(status=ReviewStatus.AWAITING_EDITOR_FEEDBACK))
+    def search(self, query, fields=None):
+        """Match every word of the query across the given fields (or titles, authors, and reviewers by default)."""
+        fields = fields or (
+            "codebase_release__codebase__title",
+            "codebase_release__codebase__identifier",
+            "codebase_release__codebase_contributors__contributor__given_name",
+            "codebase_release__codebase_contributors__contributor__family_name",
+            "codebase_release__codebase_contributors__contributor__email",
+            "submitter__user__username",
+            "submitter__user__first_name",
+            "submitter__user__last_name",
+            "submitter__user__email",
+            "invitation_set__reviewer__member_profile__user__username",
+            "invitation_set__reviewer__member_profile__user__first_name",
+            "invitation_set__reviewer__member_profile__user__last_name",
+            "invitation_set__reviewer__member_profile__user__email",
+        )
+        matches = PeerReview.objects.all()
+        for word in query.split():
+            terms = Q()
+            for field in fields:
+                terms |= Q(**{f"{field}__icontains": word})
+            matches = matches.filter(terms)
+        # filtering through a subquery keeps multi-valued joins from duplicating rows or inflating counts
+        return self.filter(pk__in=matches.values("pk"))
 
-    def author_changes_requested(self):
-        return self.filter(status=ReviewStatus.AWAITING_AUTHOR_CHANGES)
+    def for_role(self, user, role):
+        """The reviews a user works on as editor, reviewer or author, annotated with whether they need to act.
+        Requires with_progress(); editors must be checked for permission first"""
+        if role == "editor":
+            return self.annotate(needs_action=models.F("needs_editor"))
+        if role == "reviewer":
+            invitations = PeerReviewInvitation.objects.filter(review=models.OuterRef("pk"))
+            return self.filter(models.Exists(invitations.filter(reviewer__member_profile__user=user))).annotate(
+                needs_action=models.Exists(
+                    PeerReviewInvitation.objects.needing_action(user).filter(review=models.OuterRef("pk"))
+                )
+            )
+        if role == "author":
+            return self.submitted_by(user).annotate(
+                needs_action=models.ExpressionWrapper(
+                    Q(closed=False, status=ReviewStatus.AWAITING_AUTHOR_CHANGES),
+                    output_field=models.BooleanField(),
+                )
+            )
+        raise ValueError(f"Unknown review role: {role}")
 
-    def reviewer_feedback_requested(self):
-        return self.filter(status=ReviewStatus.AWAITING_REVIEWER_FEEDBACK)
+    def in_queue(self, queue):
+        """Filter by queue; requires for_role()"""
+        return self.filter(self.QUEUES[queue])
 
-    def with_filters(self, query_params):
-        queryset = self
-        if not query_params.get("include_closed"):
-            queryset = queryset.review_open()
-        if query_params.get("requires_editor_input"):
-            queryset = queryset.requires_editor_input()
-        if query_params.get("author_changes_requested"):
-            queryset = queryset.author_changes_requested()
-        if query_params.get("reviewer_feedback_requested"):
-            queryset = queryset.reviewer_feedback_requested()
-        return queryset
+    def queue_counts(self):
+        """How many reviews are in each queue; requires for_role()"""
+        return self.order_by().aggregate(
+            **{
+                queue: models.Count("pk", filter=condition or None, distinct=True)
+                for queue, condition in self.QUEUES.items()
+            }
+        )
 
     def completed(self, **kwargs):
         return self.filter(status=ReviewStatus.COMPLETE, **kwargs)
@@ -2677,9 +2773,6 @@ class PeerReview(models.Model):
     def get_edit_url(self):
         return reverse("library:profile-edit", kwargs={"user_pk": self.user.id})
 
-    def get_change_closed_url(self):
-        return reverse("library:peer-review-change-closed", kwargs={"slug": self.slug})
-
     def get_invite(self, member_profile):
         # return self.invitation_set.filter(candidate_reviewer=member_profile).first()
         return self.invitation_set.filter(reviewer__member_profile=member_profile).first()
@@ -2690,9 +2783,6 @@ class PeerReview(models.Model):
             self.slug = uuid.uuid4()
             self.save()
         return reverse("library:peer-review-detail", kwargs={"slug": self.slug})
-
-    def get_event_list_url(self):
-        return reverse("library:peer-review-event-list", kwargs={"slug": self.slug})
 
     @transaction.atomic
     def set_complete_status(self, editor: MemberProfile):
@@ -2720,23 +2810,6 @@ class PeerReview(models.Model):
     def log(self, message: str, action: PeerReviewEvent, author: MemberProfile):
         return self.event_set.create(message=message, action=action.name, author=author)
 
-    @transaction.atomic
-    def editor_change_review_status(self, editor: MemberProfile, status: ReviewStatus):
-        self._lock_for_transition()
-        if status == ReviewStatus.COMPLETE:
-            raise ValidationError("Use Accept and certify to complete a peer review.")
-        self.validate_active()
-        if self.status == status:
-            return False
-        self.log(
-            author=editor,
-            action=PeerReviewEvent.REVIEW_STATUS_UPDATED,
-            message=f"Editor changed peer review status: {self.status} -> {status}",
-        )
-        self.status = status
-        self.save()
-        return True
-
     def validate_active(self):
         if self.closed or self.is_complete or self.codebase_release.is_review_complete:
             raise ValidationError("This peer review is closed or complete.")
@@ -2745,13 +2818,15 @@ class PeerReview(models.Model):
     def author_resubmitted_changes(self, changes_made=None):
         self._lock_for_transition()
         self.validate_active()
+        if not self.is_awaiting_author_changes:
+            raise ValidationError("This review is not awaiting author changes.")
         author = self.submitter
         self.log(
-            message=f"Release has been resubmitted for review: {changes_made}",
+            message="Release has been resubmitted for review" + (f": {changes_made}" if changes_made else ""),
             action=PeerReviewEvent.AUTHOR_RESUBMITTED,
             author=author,
         )
-        self.send_author_updated_content_email()
+        self.send_author_updated_content_email(changes_made)
 
     def _lock_for_transition(self):
         """Serialize with review requests and reload state inside a transaction."""
@@ -2759,45 +2834,57 @@ class PeerReview(models.Model):
         self.refresh_from_db()
 
     def validate_reopen(self):
-        self.validate_cancellable()
+        self.validate_closable()
         if not self.closed:
             return
         if self.get_codebase_latest_active_review(self.codebase_release.codebase):
             raise ValidationError("Another active peer review already exists for this codebase.")
         self.codebase_release.validate_publishable()
 
-    def validate_cancellable(self):
+    @property
+    def is_closable(self):
+        return not (self.is_complete or self.codebase_release.is_review_complete)
+
+    def validate_closable(self):
+        if not self.is_closable:
+            raise ValidationError("Completed reviews cannot be closed or reopened.")
+
+    @property
+    def is_cancellable(self):
+        """Whether the submitter may still withdraw or restart it: nobody has reviewed or decided anything yet"""
         protected_events = (
             PeerReviewEvent.REVIEWER_FEEDBACK_SUBMITTED.name,
             PeerReviewEvent.REVISIONS_REQUESTED.name,
             PeerReviewEvent.RELEASE_CERTIFIED.name,
         )
-        if (
+        return not (
             self.is_complete
             or self.is_awaiting_author_changes
             or self.codebase_release.is_review_complete
             or PeerReviewerFeedback.objects.for_review(self).with_review_decisions().exists()
             or self.event_set.filter(action__in=protected_events).exists()
-        ):
+        )
+
+    def validate_cancellable(self):
+        if not self.is_cancellable:
             raise ValidationError(
                 "This review has submitted feedback or an editorial decision. "
                 "Curatorial handling is required to close or reopen it."
             )
 
     @transaction.atomic
-    def close(self, submitter_or_editor: MemberProfile):
+    def close(self, submitter_or_editor: MemberProfile, reason="", as_editor=False):
         self._lock_for_transition()
         if self.closed:
             return False
 
-        self.validate_cancellable()
-        deleted_count, _ = PeerReviewerFeedback.objects.for_review(self).drafts().delete()
+        if as_editor:
+            self.validate_closable()
+        else:
+            self.validate_cancellable()
         self.closed = True
         self.log(
-            message=(
-                f"Premature peer review cancelled by {'submitter' if submitter_or_editor == self.submitter else 'editor'}; "
-                f"discarded {deleted_count} unsubmitted feedback draft(s)"
-            ),
+            message=f"Peer review closed. {reason.strip()}".strip(),
             action=PeerReviewEvent.REVIEW_CLOSED,
             author=submitter_or_editor,
         )
@@ -2805,25 +2892,20 @@ class PeerReview(models.Model):
         return True
 
     @transaction.atomic
-    def reopen(self, submitter_or_editor: MemberProfile):
+    def reopen(self, submitter_or_editor: MemberProfile, as_editor=False):
         self._lock_for_transition()
         self.validate_reopen()
         if not self.closed:
             return False
 
-        # Older close actions retained drafts; apply the same cancellation policy.
-        deleted_count, _ = PeerReviewerFeedback.objects.for_review(self).drafts().delete()
+        if not as_editor:
+            self.validate_cancellable()
         if not self.codebase_release.is_published:
             self.codebase_release.status = CodebaseRelease.Status.UNDER_REVIEW
             self.codebase_release.save(update_fields=["status"])
         self.closed = False
-        self.status = ReviewStatus.AWAITING_REVIEWER_FEEDBACK
-        self.invitation_set.update(accepted=None)
         self.log(
-            message=(
-                f"Peer review reopened by {'submitter' if submitter_or_editor == self.submitter else 'editor'}; "
-                f"invitations reset to pending; discarded {deleted_count} retained unsubmitted feedback draft(s)"
-            ),
+            message="Peer review reopened; feedback and invitation responses retained.",
             action=PeerReviewEvent.REVIEW_REOPENED,
             author=submitter_or_editor,
         )
@@ -2832,19 +2914,22 @@ class PeerReview(models.Model):
         return True
 
     @transaction.atomic
-    def send_author_updated_content_email(self):
+    def send_author_updated_content_email(self, changes_made=None):
         self._lock_for_transition()
         self.validate_active()
         qs = self.invitation_set.filter(accepted=True)
         # if there are no currently accepted invitations, status should be set to awaiting editor feedback
-        self.status = ReviewStatus.AWAITING_REVIEWER_FEEDBACK if qs.exists() else ReviewStatus.AWAITING_EDITOR_FEEDBACK
+        has_reviewers = qs.exists()
         for invitation in qs:
-            invitation.send_author_resubmitted_email()
-        self.save()
+            invitation.send_author_resubmitted_email(changes_made)
+        self.status = (
+            ReviewStatus.AWAITING_REVIEWER_FEEDBACK if has_reviewers else ReviewStatus.AWAITING_EDITOR_FEEDBACK
+        )
+        self.save(update_fields=["status", "last_modified"])
 
     def send_author_requested_peer_review_email(self):
         send_markdown_email(
-            subject="Peer review: New request",
+            subject=f"Peer review requested: {self.title}",
             template_name="library/review/email/review_requested.jinja",
             context={"review": self},
             to=[settings.REVIEW_EDITOR_EMAIL],
@@ -2852,21 +2937,11 @@ class PeerReview(models.Model):
 
     def send_model_certified_email(self):
         send_markdown_email(
-            subject="Peer review completed",
+            subject=f"Peer review completed: {self.title}",
             template_name="library/review/email/model_certified.jinja",
             context={"review": self},
             to=[self.submitter.email],
             cc=[settings.REVIEW_EDITOR_EMAIL],
-        )
-
-    @cached_property
-    def review_status_json(self):
-        return json.dumps(
-            [
-                {"value": choice[0], "label": str(choice[1])}
-                for choice in ReviewStatus.choices
-                if choice[0] != ReviewStatus.COMPLETE
-            ]
         )
 
     @property
@@ -2889,6 +2964,39 @@ class PeerReview(models.Model):
         return f"[peer review] {self.title} (status: {self.status}, created: {self.date_created}, last_modified {self.last_modified})"
 
 
+class PeerReviewerQuerySet(models.QuerySet):
+    def with_activity(self):
+        """Annotate how much and how recently each reviewer has reviewed, for choosing whom to invite.
+
+        Totals come from invitations and feedback; dates come from the review event log, since
+        feedback rows are also modified by editors.
+        """
+        now = timezone.now()
+        invitations = PeerReviewInvitation.objects.filter(reviewer=models.OuterRef("pk"))
+        open_review = Q(review__closed=False) & ~Q(review__status=ReviewStatus.COMPLETE)
+        submitted = PeerReviewerFeedback.objects.filter(invitation=models.OuterRef("pk"), reviewer_submitted=True)
+        events = PeerReviewEventLog.objects.filter(
+            author=models.OuterRef("member_profile"),
+            action__in=[
+                PeerReviewEvent.INVITATION_ACCEPTED.name,
+                PeerReviewEvent.INVITATION_DECLINED.name,
+                PeerReviewEvent.REVIEWER_FEEDBACK_SUBMITTED.name,
+            ],
+        )
+        recent_submissions = events.filter(
+            action=PeerReviewEvent.REVIEWER_FEEDBACK_SUBMITTED.name,
+            date_created__gte=now - timedelta(days=365),
+        )
+        return self.annotate(
+            last_active=models.Subquery(events.order_by("-date_created").values("date_created")[:1]),
+            invitations_sent=_count(invitations, "reviewer"),
+            invitations_accepted=_count(invitations.filter(accepted=True), "reviewer"),
+            current_reviews=_count(invitations.filter(open_review, accepted=True), "reviewer"),
+            reviews_completed=_count(invitations.filter(models.Exists(submitted)), "reviewer"),
+            reviews_completed_last_year=_count(recent_submissions, "author", field="review"),
+        )
+
+
 @register_snippet
 class PeerReviewer(index.Indexed, models.Model):
     date_created = models.DateTimeField(auto_now_add=True)
@@ -2907,6 +3015,8 @@ class PeerReviewer(index.Indexed, models.Model):
         help_text=_("Areas of expertise, e.g. social science, biology"),
     )
     notes = models.TextField(blank=True, help_text=_("Any additional notes about this reviewer"))
+
+    objects = PeerReviewerQuerySet.as_manager()
 
     search_fields = [
         index.FilterField("is_active"),
@@ -2931,6 +3041,29 @@ class PeerReviewer(index.Indexed, models.Model):
 
 
 class PeerReviewInvitationQuerySet(models.QuerySet):
+    def with_current_round(self):
+        """Annotate whether the latest feedback was submitted and when that round began"""
+        latest = PeerReviewerFeedback.objects.filter(invitation=models.OuterRef("pk")).order_by("-pk")
+        return self.annotate(
+            latest_submitted=models.Subquery(latest.values("reviewer_submitted")[:1]),
+            round_started=models.Subquery(latest.values("date_created")[:1]),
+        )
+
+    def needing_action(self, user):
+        cutoff = timezone.now() - timedelta(days=settings.PEER_REVIEW_INVITATION_EXPIRATION)
+        awaiting_reply = Q(accepted__isnull=True, date_sent__gte=cutoff)
+        awaiting_feedback = (
+            Q(accepted=True)
+            & ~Q(review__status=ReviewStatus.AWAITING_AUTHOR_CHANGES)
+            & (Q(latest_submitted=False) | Q(latest_submitted__isnull=True))
+        )
+        return (
+            self.filter(reviewer__member_profile__user=user, review__closed=False)
+            .exclude(review__status=ReviewStatus.COMPLETE)
+            .with_current_round()
+            .filter(awaiting_reply | awaiting_feedback)
+        )
+
     def accepted(self, **kwargs):
         return self.filter(accepted=True, **kwargs)
 
@@ -2939,11 +3072,6 @@ class PeerReviewInvitationQuerySet(models.QuerySet):
 
     def pending(self, **kwargs):
         return self.filter(accepted__isnull=True, **kwargs)
-
-    def with_reviewer_statistics(self):
-        return self.prefetch_related(
-            models.Prefetch("candidate_reviewer", PeerReview.objects.find_candidate_reviewers())
-        )
 
 
 @register_snippet
@@ -2992,6 +3120,35 @@ class PeerReviewInvitation(models.Model):
         return timezone.now() > self.expiration_date
 
     @property
+    def feedback_due_date(self):
+        """When the reviewer's feedback for the current round is due, or None if nothing is owed"""
+        review = self.review
+        if (
+            not self.accepted
+            or review.closed
+            or review.status in (ReviewStatus.COMPLETE, ReviewStatus.AWAITING_AUTHOR_CHANGES)
+        ):
+            return None
+        latest = self.current_feedback
+        if latest is None or latest.reviewer_submitted:
+            return None
+        return latest.date_created + timedelta(days=settings.PEER_REVIEW_FEEDBACK_DUE_DAYS)
+
+    @property
+    def current_feedback(self):
+        """The newest feedback, which belongs to the current round. Reads prefetched feedback when available"""
+        return max(self.feedback_set.all(), key=lambda feedback: feedback.pk, default=None)
+
+    @property
+    def is_feedback_overdue(self):
+        due = self.feedback_due_date
+        return due is not None and timezone.now() > due
+
+    @property
+    def reviewer_profile(self):
+        return self.reviewer.member_profile if self.reviewer else self.candidate_reviewer
+
+    @property
     def reviewer_email(self):
         return self.reviewer.member_profile.email
 
@@ -3008,7 +3165,7 @@ class PeerReviewInvitation(models.Model):
         return settings.DEFAULT_FROM_EMAIL
 
     @transaction.atomic
-    def send_author_resubmitted_email(self):
+    def send_author_resubmitted_email(self, changes_made=None):
         self.review._lock_for_transition()
         self.review.validate_active()
         if not self.accepted:
@@ -3019,6 +3176,7 @@ class PeerReviewInvitation(models.Model):
             template_name="library/review/email/author_updated_content_for_reviewer_email.jinja",
             context={
                 "invitation": self,
+                "changes_made": changes_made,
                 # create a fresh feedback object for the reviewer to edit
                 "feedback": self.feedback_set.create(),
             },
@@ -3030,6 +3188,11 @@ class PeerReviewInvitation(models.Model):
     def send_candidate_reviewer_email(self, resend=False):
         self.review._lock_for_transition()
         self.review.validate_active()
+        self.refresh_from_db()
+        if self.accepted is not None:
+            raise ValidationError("This invitation has already been answered.")
+        if not self.reviewer or not self.reviewer.is_active or not self.reviewer.member_profile.user.is_active:
+            raise ValidationError("This reviewer is not currently available for invitations.")
         self.date_sent = timezone.now()
         self.save(update_fields=["date_sent"])
         send_markdown_email(
@@ -3110,9 +3273,6 @@ class PeerReviewerFeedbackQuerySet(models.QuerySet):
     def for_review(self, review):
         return self.filter(invitation__review=review)
 
-    def drafts(self):
-        return self.filter(reviewer_submitted=False)
-
     def with_review_decisions(self):
         return self.filter(Q(reviewer_submitted=True) | ~Q(private_editor_notes="") | ~Q(notes_to_author=""))
 
@@ -3167,12 +3327,14 @@ class PeerReviewerFeedback(models.Model):
     objects = PeerReviewerFeedbackQuerySet.as_manager()
 
     def validate_editable(self):
-        if not type(self).objects.filter(pk=self.pk).exists():
-            raise ValidationError("This feedback draft was discarded when the review was cancelled.")
         self.invitation.refresh_from_db()
         self.invitation.review.validate_active()
         if not self.invitation.accepted:
             raise ValidationError("Accept the invitation before updating feedback.")
+        if not self.is_latest:
+            raise ValidationError("This feedback is from an earlier round and is read-only.")
+        if self.invitation.review.is_awaiting_author_changes:
+            raise ValidationError("Revisions have been requested; feedback is read-only until the author resubmits.")
 
     def get_absolute_url(self):
         return reverse(
@@ -3180,11 +3342,10 @@ class PeerReviewerFeedback(models.Model):
             kwargs={"slug": self.invitation.slug, "feedback_id": self.id},
         )
 
-    def get_editor_url(self):
-        return reverse(
-            "library:peer-review-feedback-editor-edit",
-            kwargs={"slug": self.invitation.slug, "feedback_id": self.id},
-        )
+    @property
+    def is_latest(self):
+        """Only the newest feedback of an invitation belongs to the current review round"""
+        return not self.invitation.feedback_set.filter(pk__gt=self.pk).exists()
 
     @transaction.atomic
     def reviewer_completed(self):
@@ -3244,7 +3405,7 @@ class PeerReviewerFeedback(models.Model):
         else:
             template_name = "library/review/email/model_revisions_requested.jinja"
         send_markdown_email(
-            subject="Peer review: revisions requested",
+            subject=f"Peer review revisions requested: {review.title}",
             template_name=template_name,
             context={"review": review, "feedback": self},
             to=recipients,
@@ -3703,7 +3864,18 @@ class PeerReviewEventLog(models.Model):
         on_delete=models.CASCADE,
         help_text=_("User originating this action"),
     )
-    message = models.CharField(blank=True, max_length=500)
+    message = models.TextField(blank=True)
+
+    @property
+    def note(self):
+        """The author's summary of changes or the reason for closing, when the event recorded one"""
+        if self.action == PeerReviewEvent.AUTHOR_RESUBMITTED.name:
+            note = self.message.partition(": ")[2]
+            # older events logged a missing summary as "None"
+            return "" if note == "None" else note
+        if self.action == PeerReviewEvent.REVIEW_CLOSED.name:
+            return self.message.removeprefix("Peer review closed.").strip()
+        return ""
 
 
 class DataCiteRegistrationLogQuerySet(models.QuerySet):

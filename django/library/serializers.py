@@ -12,6 +12,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 from wagtail.images.models import SourceImageIOError
 
+from core.fields import sanitize_html
 from core.models import MemberProfile
 from core.validators import validate_affiliations
 from core.serializers import (
@@ -45,7 +46,6 @@ from .models import (
     CodebaseImage,
     PeerReviewerFeedback,
     PeerReviewInvitation,
-    PeerReviewEventLog,
     ReviewStatus,
 )
 
@@ -55,12 +55,10 @@ YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"}
 YOUTUBE_VIDEO_ID_LENGTH = 11
 
 
-class PeerReviewStatusSerializer(serializers.Serializer):
-    status = serializers.ChoiceField(choices=ReviewStatus.choices)
-
-
 class PeerReviewInvitationRequestSerializer(serializers.Serializer):
-    id = serializers.PrimaryKeyRelatedField(queryset=PeerReviewer.objects.all())
+    id = serializers.PrimaryKeyRelatedField(
+        queryset=PeerReviewer.objects.filter(is_active=True, member_profile__user__is_active=True)
+    )
 
 
 def is_valid_youtube_url(value):
@@ -778,37 +776,140 @@ class CodebaseReleaseEditSerializer(CodebaseReleaseSerializer):
         fields = CodebaseReleaseSerializer.Meta.fields + ("possible_licenses",)
 
 
-class PeerReviewFeedbackEditorSerializer(serializers.ModelSerializer):
-    editor_url = serializers.CharField(source="get_editor_url")
-    reviewer_name = serializers.SerializerMethodField()
-    review_status = serializers.SerializerMethodField()
+class PeerReviewFeedbackReviewerSerializer(serializers.ModelSerializer):
+    """A reviewer's own feedback, without the editor's notes"""
 
-    def get_review_status(self, instance):
-        return instance.invitation.review.get_status_display()
+    reviewer_name = serializers.CharField(source="invitation.reviewer_profile.name")
+    reviewer_url = serializers.CharField(source="invitation.reviewer_profile.profile_url")
+    reviewer_avatar = serializers.CharField(source="invitation.reviewer_profile.avatar_url", allow_null=True)
+    private_reviewer_notes = serializers.SerializerMethodField()
+    private_reviewer_notes_raw = MarkdownField(source="private_reviewer_notes", read_only=True)
 
-    def get_reviewer_name(self, instance):
-        return instance.invitation.reviewer.member_profile.name
+    def get_private_reviewer_notes(self, instance):
+        return str(sanitize_html(instance.private_reviewer_notes.rendered or ""))
 
     class Meta:
         model = PeerReviewerFeedback
-        fields = "__all__"
-        read_only_fields = (
-            "date_created",
+        fields = (
+            "id",
             "last_modified",
             "invitation",
             "recommendation",
-            "reviewer",
             "private_reviewer_notes",
-            "notes_to_author",
-            "editor_url",
+            "private_reviewer_notes_raw",
             "has_narrative_documentation",
             "narrative_documentation_comments",
             "has_clean_code",
             "clean_code_comments",
             "is_runnable",
-            "reviewer_name",
             "runnable_comments",
+            "reviewer_submitted",
+            "reviewer_name",
+            "reviewer_url",
+            "reviewer_avatar",
         )
+        read_only_fields = fields
+
+
+class PeerReviewFeedbackEditorSerializer(PeerReviewFeedbackReviewerSerializer):
+    """Feedback with the editor's notes, which only editors see"""
+
+    notes_to_author_raw = MarkdownField(source="notes_to_author", read_only=True)
+    private_editor_notes_raw = MarkdownField(source="private_editor_notes", read_only=True)
+
+    class Meta(PeerReviewFeedbackReviewerSerializer.Meta):
+        fields = (*PeerReviewFeedbackReviewerSerializer.Meta.fields, "notes_to_author_raw", "private_editor_notes_raw")
+        read_only_fields = fields
+
+
+def short_date(value):
+    value = timezone.localtime(value)
+    return f"{value:%b} {value.day}"
+
+
+class PeerReviewSummarySerializer(serializers.Serializer):
+    """A review as someone sees it in their role, given as context["role"]. Requires
+    PeerReview.objects.with_progress().for_role(), and for reviewers their invitation prefetched as own_invitations
+    """
+
+    slug = serializers.UUIDField()
+    title = serializers.CharField(source="codebase_release.codebase.title")
+    version = serializers.CharField(source="codebase_release.version_number")
+    author_name = serializers.CharField(source="submitter.name")
+    author_url = serializers.CharField(source="submitter.profile_url")
+    programming_languages = serializers.SlugRelatedField(
+        source="codebase_release.programming_languages", slug_field="name", many=True, read_only=True
+    )
+    status = serializers.CharField()
+    closed = serializers.BooleanField()
+    date_created = serializers.DateTimeField()
+    last_activity = serializers.DateTimeField()
+    accepted_count = serializers.IntegerField()
+    pending_count = serializers.IntegerField()
+    submitted_count = serializers.IntegerField()
+
+    def to_representation(self, review):
+        data = super().to_representation(review)
+        role = self.context["role"]
+        release = review.codebase_release
+        # reviewers can only open an unpublished release through its share link
+        data["model_url"] = release.share_url if role == "reviewer" else release.get_absolute_url()
+        data["edit_url"] = release.get_edit_url() if role == "author" else ""
+        data["publish_url"] = release.get_publish_url() if role == "author" and release.is_review_complete else ""
+        data["published"] = release.live
+        # the review archive only exists until the release is published
+        data["download_url"] = "" if release.live else release.get_review_download_url()
+        data["state"], data["status_label"], data["overdue"] = getattr(self, f"{role}_status")(review)
+        data["needs_action"] = bool(getattr(review, "needs_action", False))
+        return data
+
+    def editor_status(self, review):
+        if review.closed:
+            return "closed", "Closed", False
+        if review.status == ReviewStatus.AWAITING_REVIEWER_FEEDBACK:
+            if review.accepted_count:
+                return "awaiting_feedback", "Awaiting feedback", review.overdue_feedback_count > 0
+            if review.pending_count:
+                return "awaiting_replies", "Awaiting replies", False
+            return "needs_reviewers", "Needs reviewers", review.reviewers_overdue
+        if review.status == ReviewStatus.AWAITING_EDITOR_FEEDBACK:
+            return "ready_for_decision", "Ready for decision", False
+        if review.status == ReviewStatus.AWAITING_AUTHOR_CHANGES:
+            return "awaiting_revisions", "Awaiting revisions", review.revisions_overdue
+        return "certified", "Certified", False
+
+    def reviewer_status(self, review):
+        invitation = review.own_invitations[0]
+        if review.closed:
+            return "closed", "Closed", False
+        if review.status == ReviewStatus.COMPLETE:
+            return "certified", "Certified", False
+        if invitation.accepted is None:
+            if invitation.is_expired:
+                return "expired", "Invitation expired", False
+            return "invited", "Invited", False
+        if invitation.accepted is False:
+            return "declined", "Declined", False
+        due = invitation.feedback_due_date
+        if due:
+            return "feedback_due", f"Feedback due {short_date(due)}", invitation.is_feedback_overdue
+        if review.status == ReviewStatus.AWAITING_AUTHOR_CHANGES:
+            return "with_author", "With author", False
+        return "submitted", "Submitted", False
+
+    def author_status(self, review):
+        if review.closed:
+            return "closed", "Closed", False
+        return {
+            ReviewStatus.AWAITING_REVIEWER_FEEDBACK: ("with_reviewers", "With reviewers", False),
+            ReviewStatus.AWAITING_EDITOR_FEEDBACK: ("with_editor", "With editor", False),
+            ReviewStatus.AWAITING_AUTHOR_CHANGES: (
+                "revisions_requested",
+                "Revisions requested",
+                review.revisions_overdue,
+            ),
+            ReviewStatus.COMPLETE: ("certified", "Certified", False),
+        }[review.status]
 
 
 class PeerReviewerSerializer(serializers.ModelSerializer):
@@ -818,6 +919,13 @@ class PeerReviewerSerializer(serializers.ModelSerializer):
     )
     member_profile = RelatedMemberProfileSerializer(read_only=True)
     date_created = serializers.DateTimeField(format=DATE_PUBLISHED_FORMAT, read_only=True)
+    # activity, present when the queryset uses PeerReviewer.objects.with_activity()
+    last_active = serializers.DateTimeField(read_only=True)
+    invitations_sent = serializers.IntegerField(read_only=True)
+    invitations_accepted = serializers.IntegerField(read_only=True)
+    current_reviews = serializers.IntegerField(read_only=True)
+    reviews_completed = serializers.IntegerField(read_only=True)
+    reviews_completed_last_year = serializers.IntegerField(read_only=True)
 
     def create(self, validated_data):
         member_profile = validated_data.pop("member_profile")
@@ -840,6 +948,12 @@ class PeerReviewerSerializer(serializers.ModelSerializer):
             "programming_languages",
             "subject_areas",
             "notes",
+            "last_active",
+            "invitations_sent",
+            "invitations_accepted",
+            "current_reviews",
+            "reviews_completed",
+            "reviews_completed_last_year",
         )
 
 
@@ -855,63 +969,11 @@ class PeerReviewInvitationSerializer(serializers.ModelSerializer):
     def get_expiration_date(self, obj):
         return format(obj.expiration_date, FULL_DATETIME_FORMAT)
 
+    is_expired = serializers.BooleanField(read_only=True)
+    feedback_due_date = serializers.DateTimeField(read_only=True)
+    is_feedback_overdue = serializers.BooleanField(read_only=True)
+
     class Meta:
         model = PeerReviewInvitation
         fields = "__all__"
         read_only_fields = ("date_created",)
-
-
-class RelatedPeerReviewInvitationSerializer(serializers.ModelSerializer):
-    url = serializers.ReadOnlyField(source="get_absolute_url")
-    latest_feedback_url = serializers.SerializerMethodField()
-    codebase_release_title = serializers.SerializerMethodField()
-    status = serializers.SerializerMethodField()
-
-    def get_latest_feedback_url(self, instance):
-        feedback = instance.feedback_set.order_by("-pk").first()
-        return feedback.get_absolute_url() if feedback is not None else None
-
-    def get_codebase_release_title(self, instance):
-        release = instance.review.codebase_release
-        version_number = release.version_number
-        title = release.codebase.title
-        return "{} {}".format(title, version_number)
-
-    def get_status(self, instance):
-        return instance.review.get_status_display()
-
-    class Meta:
-        model = PeerReviewInvitation
-        fields = (
-            "date_created",
-            "optional_message",
-            "accepted",
-            "url",
-            "latest_feedback_url",
-            "codebase_release_title",
-            "status",
-        )
-        read_only_fields = ("date_created",)
-
-
-class AuthorSerializer(serializers.ModelSerializer):
-    absolute_url = serializers.URLField(source="get_absolute_url")
-
-    class Meta:
-        model = MemberProfile
-        fields = ("name", "absolute_url")
-
-
-class PeerReviewEventLogSerializer(serializers.ModelSerializer):
-    author = AuthorSerializer()
-    date_created = serializers.DateTimeField(format="%I:%M%p %b %d, %Y")
-
-    class Meta:
-        model = PeerReviewEventLog
-        fields = (
-            "date_created",
-            "review",
-            "action",
-            "author",
-            "message",
-        )

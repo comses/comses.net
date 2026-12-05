@@ -7,26 +7,24 @@ from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.mixins import PermissionRequiredMixin, LoginRequiredMixin
 from django.core.exceptions import PermissionDenied
+from django.core.paginator import Paginator
 from django.db import transaction, IntegrityError
 from django.db.models import Q
 from django.http import (
     HttpResponse,
     Http404,
     HttpResponseRedirect,
-    HttpResponseBadRequest,
 )
 from django.shortcuts import get_object_or_404, redirect
 from django.urls import resolve, reverse
+from django.utils.decorators import method_decorator
 from django.utils import timezone
-from django.utils.translation import gettext_lazy as _
 from django.utils.text import slugify
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.cache import never_cache
 from django.views.generic import FormView, TemplateView
 from django.views.generic.base import RedirectView
-from django.views.generic.detail import DetailView
-from django.views.generic.edit import UpdateView
-from django.views.generic.list import ListView
 from ipware import get_client_ip
 from rest_framework import (
     viewsets,
@@ -44,7 +42,7 @@ from rest_framework.exceptions import (
 )
 from rest_framework.filters import OrderingFilter
 from rest_framework.permissions import IsAuthenticatedOrReadOnly
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from core.models import MemberProfile
@@ -72,8 +70,9 @@ from .forms import (
     PeerReviewInvitationReplyForm,
     PeerReviewInvitationForm,
     PeerReviewerFeedbackEditorForm,
+    PeerReviewRevisionForm,
     PeerReviewFilterForm,
-    PeerReviewClosedActionForm,
+    PeerReviewCloseForm,
 )
 from .fs import (
     FileCategories,
@@ -116,10 +115,18 @@ from .serializers import (
     CodebaseReleaseEditSerializer,
     CodebaseImageSerializer,
     PeerReviewInvitationSerializer,
-    PeerReviewFeedbackEditorSerializer,
-    PeerReviewEventLogSerializer,
-    PeerReviewStatusSerializer,
     PeerReviewInvitationRequestSerializer,
+    PeerReviewSummarySerializer,
+)
+from .review_hub import (
+    ROLES as REVIEW_ROLES,
+    ROLES_BY_VIEW as REVIEW_ROLES_BY_VIEW,
+    hub_url,
+    review_counts,
+    review_role,
+    review_workspace,
+    role_reviews,
+    search_reviews,
 )
 from .tasks import (
     import_github_release_task,
@@ -144,85 +151,76 @@ def has_permission_to_create_release(request, view):
     return user.has_perms(required_perms, obj=codebase)
 
 
-class PeerReviewDashboardView(PermissionRequiredMixin, ListView):
-    template_name = "library/review/dashboard.jinja"
-    model = PeerReview
-    permission_required = "library.change_peerreview"
-    context_object_name = "codebases"
-    paginate_by = 15
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def peer_review_counts(request):
+    return Response(review_counts(request.user))
 
-    def get_form(self):
-        return PeerReviewFilterForm(self.request.GET)
 
-    def get_query_params(self):
-        form = self.get_form()
-        if form.is_valid():
-            return form.cleaned_data
-        return {}
+@method_decorator(never_cache, name="dispatch")
+class ReviewHubView(LoginRequiredMixin, TemplateView):
+    """Everyone's review work in one place: assignments, submissions and, for editors, the editorial queue"""
 
-    def get_queryset(self):
-        query_params = self.get_query_params()
-        order_by = query_params.get("order_by")
-        reviews = PeerReview.objects.with_filters(query_params)
-        return Codebase.objects.with_reviews(reviews).order_by(order_by)
+    template_name = "library/review/hub.jinja"
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        context["form"] = self.get_form()
-        query = self.request.GET.copy()
-        if "page" in query:
-            query.pop("page")
-        if query:
-            query_string = f"&{query.urlencode()}"
-        else:
-            query_string = ""
-        context["query_string"] = query_string
+        selected = self.select_view()
+        context.update(selected=selected, role=REVIEW_ROLES_BY_VIEW[selected])
         return context
 
+    def select_view(self):
+        """Use the requested view, else the first with work waiting"""
+        is_editor = self.request.user.has_perm("library.change_peerreview")
+        allowed = ["assigned", "submissions"] + (["editorial"] if is_editor else [])
+        requested = self.request.GET.get("view")
+        if requested == "editorial" and not is_editor:
+            raise PermissionDenied
+        if requested in allowed:
+            return requested
+        counts = review_counts(self.request.user)
+        return next((key for key in allowed if counts[key]), None) or self.fallback_view(is_editor)
 
-class PeerReviewEditorView(PermissionRequiredMixin, DetailView):
-    context_object_name = "review"
-    model = PeerReview
-    permission_required = "library.change_peerreview"
-    slug_field = "slug"
-    template_name = "library/review/editor_update.jinja"
-
-    def put(self, request, *args, **kwargs):
-        request.kwargs = kwargs
-        return _change_peer_review_status(request)
+    def fallback_view(self, is_editor):
+        if is_editor:
+            return "editorial"
+        if PeerReview.objects.submitted_by(self.request.user).exists():
+            return "submissions"
+        return "assigned"
 
 
-class PeerReviewChangeClosedView(PermissionRequiredMixin, DetailView):
-    context_object_name = "review"
-    model = PeerReview
-    permission_required = "library.change_peerreview"
-    slug_field = "slug"
+def release_page_context(release, user):
+    context = add_user_retrieve_perms(release, {"release": release}, user)
+    # a link to the review for anyone taking part in it, closed or not
+    review = getattr(release, "review", None)
+    context["review_url"] = review.get_absolute_url() if review and review_role(review, user) else None
+    return context
 
-    def has_permission(self):
-        has_base_permission = super().has_permission()
-        if has_base_permission:
-            return True
-        obj = self.get_object()
-        return obj.submitter.user == self.request.user
 
-    def post(self, request, *args, **kwargs):
-        review = self.get_object()
-        form = PeerReviewClosedActionForm(request.POST)
-        if not form.is_valid():
-            return HttpResponseBadRequest("Invalid action")
-        action = form.cleaned_data["action"]
-        try:
-            if action == "close":
-                review.close(request.user.member_profile)
-            else:
-                review.reopen(request.user.member_profile)
-        except ValidationError as exc:
-            return HttpResponseBadRequest(str(exc.detail[0]))
-        messages.success(
-            request,
-            (f"Review successfully {action}{'d' if action == 'close' else 'ed'}"),
-        )
-        return redirect(request.META.get("HTTP_REFERER") or review.get_absolute_url())
+class PeerReviewRedirectView(LoginRequiredMixin, RedirectView):
+    """A review's own link opens it in the hub, in the role the user takes part in it as"""
+
+    def get_redirect_url(self, slug):
+        review = get_object_or_404(PeerReview, slug=slug)
+        role = review_role(review, self.request.user)
+        if role is None:
+            raise Http404
+        return hub_url(review, role)
+
+
+class PeerReviewInvitationRedirectView(LoginRequiredMixin, RedirectView):
+    """Emailed invitation and feedback links open the review in the hub, for its reviewer or an editor"""
+
+    def get_redirect_url(self, slug, feedback_id=None):
+        invitation = get_object_or_404(PeerReviewInvitation.objects.select_related("review", "reviewer"), slug=slug)
+        if feedback_id is not None:
+            get_object_or_404(invitation.feedback_set, pk=feedback_id)
+        user = self.request.user
+        if invitation.reviewer and invitation.reviewer.member_profile_id == user.member_profile.pk:
+            return hub_url(invitation.review, "reviewer")
+        if user.has_perm("library.change_peerreview"):
+            return hub_url(invitation.review, "editor")
+        raise Http404
 
 
 class ChangePeerReviewPermission(permissions.BasePermission):
@@ -232,10 +230,120 @@ class ChangePeerReviewPermission(permissions.BasePermission):
         raise DrfPermissionDenied
 
 
-class PeerReviewerDashboardView(PermissionRequiredMixin, ListView):
+def get_role_review(request, slug, role):
+    """The review as the user sees it in a role, or 404 if they have no part in it"""
+    if role not in REVIEW_ROLES:
+        raise NotFound("Unknown role.")
+    return get_object_or_404(role_reviews(request.user, role), slug=slug)
+
+
+def workspace_response(request, slug, role):
+    return Response(review_workspace(get_role_review(request, slug, role), role, request))
+
+
+def save_for_workspace(form, request, slug, role):
+    if not form.is_valid():
+        return Response(form.errors, status=status.HTTP_400_BAD_REQUEST)
+    form.save()
+    return workspace_response(request, slug, role)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def peer_review_dashboard_data(request):
+    form = PeerReviewFilterForm(request.query_params)
+    if not form.is_valid():
+        return Response(form.errors, status=status.HTTP_400_BAD_REQUEST)
+    role = form.cleaned_data["role"]
+    matching = search_reviews(role_reviews(request.user, role), role, form.cleaned_data["query"])
+    queue = form.cleaned_data["queue"]
+    reviews = matching.in_queue(queue)
+    ordering = ("-needs_action",) if queue == "open" else ()
+    reviews = reviews.order_by(*ordering, form.cleaned_data["order_by"], "pk")
+    page = Paginator(reviews, 15).get_page(request.query_params.get("page"))
+    return Response(
+        {
+            "results": PeerReviewSummarySerializer(page.object_list, many=True, context={"role": role}).data,
+            "count": page.paginator.count,
+            "page": page.number,
+            "pages": page.paginator.num_pages,
+            "queue_counts": matching.queue_counts(),
+        }
+    )
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def peer_review_workspace(request, slug):
+    return workspace_response(request, slug, request.query_params.get("role", "editor"))
+
+
+def get_feedback_or_404(queryset, raw_id):
+    if isinstance(raw_id, bool):
+        raise Http404
+    try:
+        pk = int(raw_id)
+    except (TypeError, ValueError):
+        raise Http404
+    return get_object_or_404(queryset, pk=pk)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def peer_review_workspace_decision(request, slug):
+    """Close or reopen the review, or save the editor's response to the latest feedback"""
+    review = get_role_review(request, slug, "editor")
+    editor = request.user.member_profile
+    action = request.data.get("action")
+    if action == "close":
+        form = PeerReviewCloseForm(request.data)
+        if not form.is_valid():
+            return Response(form.errors, status=status.HTTP_400_BAD_REQUEST)
+        review.close(editor, reason=form.cleaned_data["reason"], as_editor=True)
+    elif action == "reopen":
+        review.reopen(editor, as_editor=True)
+    else:
+        feedback = get_feedback_or_404(
+            PeerReviewerFeedback.objects.filter(invitation__review=review),
+            request.data.get("feedback_id"),
+        )
+        form = PeerReviewerFeedbackEditorForm(data=request.data, instance=feedback, editor=editor)
+        return save_for_workspace(form, request, slug, "editor")
+    return workspace_response(request, slug, "editor")
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def peer_review_workspace_withdraw(request, slug):
+    """The author withdraws their request, before anyone has reviewed it"""
+    review = get_role_review(request, slug, "author")
+    review.close(request.user.member_profile)
+    return workspace_response(request, slug, "author")
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def peer_review_workspace_reply(request, slug):
+    """Accept or decline the user's invitation to review"""
+    review = get_role_review(request, slug, "reviewer")
+    form = PeerReviewInvitationReplyForm(data=request.data, instance=review.own_invitations[0])
+    return save_for_workspace(form, request, slug, "reviewer")
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def peer_review_workspace_feedback(request, slug):
+    """Save or submit the user's feedback for the current round"""
+    review = get_role_review(request, slug, "reviewer")
+    feedback = get_feedback_or_404(review.own_invitations[0].feedback_set, request.data.get("feedback_id"))
+    form = PeerReviewerFeedbackReviewerForm(data=request.data, instance=feedback)
+    return save_for_workspace(form, request, slug, "reviewer")
+
+
+class PeerReviewerDashboardView(PermissionRequiredMixin, TemplateView):
     template_name = "library/review/reviewers.jinja"
-    model = PeerReviewer
     permission_required = "library.change_peerreview"
+    extra_context = {"selected": "reviewers"}
 
 
 class PeerReviewerFilter(filters.BaseFilterBackend):
@@ -252,8 +360,11 @@ class PeerReviewerPermission(permissions.BasePermission):
     def has_permission(self, request, view):
         if request.user.has_perm("library.change_peerreview"):
             return True
-        if view.action == "create" and not self._is_creating_self_reviewer(request):
-            raise DrfPermissionDenied
+        # others may only see or manage their own reviewer profile
+        if not request.user.is_authenticated or view.action == "list":
+            return False
+        if view.action == "create":
+            return self._is_creating_self_reviewer(request)
         return True  # drop through to object permission check
 
     def has_object_permission(self, request, view, obj: PeerReviewer):
@@ -270,31 +381,20 @@ class PeerReviewerPermission(permissions.BasePermission):
 
 
 class PeerReviewerViewSet(CommonViewSetMixin, NoDeleteViewSet):
-    queryset = PeerReviewer.objects.all()
+    queryset = (
+        PeerReviewer.objects.with_activity()
+        .select_related("member_profile__user", "member_profile__picture")
+        .prefetch_related("member_profile__tags")
+    )
     pagination_class = None
     serializer_class = PeerReviewerSerializer
     permission_classes = (PeerReviewerPermission,)
     filter_backends = (PeerReviewerFilter,)
 
 
-@api_view(["PUT"])
-@permission_classes([])
-def _change_peer_review_status(request):
-    if not request.user.has_perm("library.change_peerreview"):
-        raise PermissionDenied()
-    slug = request.kwargs.get("slug")
-    review = get_object_or_404(PeerReview, slug=slug)
-
-    serializer = PeerReviewStatusSerializer(data=request.data)
-    serializer.is_valid(raise_exception=True)
-    new_status = ReviewStatus(serializer.validated_data["status"])
-    review.editor_change_review_status(request.user.member_profile, new_status)
-
-    return Response(data={"status": new_status.name}, status=status.HTTP_200_OK)
-
-
 class PeerReviewInvitationViewSet(viewsets.ReadOnlyModelViewSet):
-    queryset = PeerReviewInvitation.objects.with_reviewer_statistics()
+    pagination_class = None
+    queryset = PeerReviewInvitation.objects.all()
     permission_classes = (ChangePeerReviewPermission,)
     serializer_class = PeerReviewInvitationSerializer
     lookup_url_kwarg = "invitation_slug"
@@ -302,7 +402,11 @@ class PeerReviewInvitationViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         slug = self.kwargs["slug"]
-        return self.queryset.filter(review__slug=slug)
+        return (
+            self.queryset.filter(review__slug=slug)
+            .select_related("review", "reviewer__member_profile__user", "reviewer__member_profile__picture")
+            .prefetch_related("feedback_set", "reviewer__member_profile__tags")
+        )
 
     @transaction.atomic
     @action(detail=False, methods=["post"])
@@ -323,7 +427,7 @@ class PeerReviewInvitationViewSet(viewsets.ReadOnlyModelViewSet):
             invitation.send_candidate_reviewer_email()
             return Response(status=status.HTTP_200_OK)
         else:
-            return Response(status=status.HTTP_400_BAD_REQUEST, data=form.errors)
+            return Response(status=status.HTTP_400_BAD_REQUEST, data={"non_field_errors": form.non_field_errors()})
 
     @transaction.atomic
     @action(detail=True, methods=["post"])
@@ -331,127 +435,6 @@ class PeerReviewInvitationViewSet(viewsets.ReadOnlyModelViewSet):
         invitation = self.get_object()
         invitation.send_candidate_reviewer_email(resend=True)
         return Response(status=status.HTTP_200_OK)
-
-
-class PeerReviewValidationMixin:
-    def dispatch(self, request, *args, **kwargs):
-        try:
-            return super().dispatch(request, *args, **kwargs)
-        except ValidationError as exc:
-            return HttpResponseBadRequest(str(exc.detail[0]))
-
-
-class PeerReviewInvitationUpdateView(PeerReviewValidationMixin, UpdateView):
-    context_object_name = "invitation"
-    form_class = PeerReviewInvitationReplyForm
-    queryset = PeerReviewInvitation.objects.all()
-    template_name = "library/review/invitations/update.jinja"
-
-    def get_object(self, queryset=None):
-        invitation = super().get_object(queryset)
-        if invitation.review.closed or invitation.review.is_complete:
-            raise PermissionDenied("This peer review is closed or complete.")
-        return invitation
-
-    def get(self, request, *args, **kwargs):
-        self.object = self.get_object()
-        if self.object.accepted:
-            return redirect(self.object.latest_feedback)
-        elif self.object.is_expired:
-            error_message = _("This invitation has expired.")
-            messages.error(request, error_message)
-            raise PermissionDenied(error_message)
-        elif self.object.accepted is False:
-            messages.warning(request, _("You previously declined this invitation."))
-        return super().get(request, *args, **kwargs)
-
-    def get_success_url(self):
-        if self.object.accepted:
-            return self.object.latest_feedback.get_absolute_url()
-        else:
-            return self.object.get_absolute_url()
-
-
-class PeerReviewFeedbackViewSet(viewsets.ReadOnlyModelViewSet):
-    queryset = PeerReviewerFeedback.objects.all()
-    serializer_class = PeerReviewFeedbackEditorSerializer
-    permission_classes = (ChangePeerReviewPermission,)
-
-    def get_queryset(self):
-        slug = self.kwargs["slug"]
-        return self.queryset.filter(invitation__review__slug=slug)
-
-
-class PeerReviewFeedbackUpdateView(PeerReviewValidationMixin, UpdateView):
-    context_object_name = "review_feedback"
-    form_class = PeerReviewerFeedbackReviewerForm
-    template_name = "library/review/feedback/update.jinja"
-    pk_url_kwarg = "feedback_id"
-    queryset = PeerReviewerFeedback.objects.all()
-
-    def get_queryset(self):
-        return super().get_queryset().filter(invitation__slug=self.kwargs["slug"])
-
-    def get(self, request, *args, **kwargs):
-        self.object = self.get_object()
-        if not self.object.invitation.accepted:
-            raise PermissionDenied(_("Sorry, you have already declined this invitation"))
-        return super().get(request, *args, **kwargs)
-
-    def get_context_data(self, **kwargs):
-        other_feedback = self.object.invitation.feedback_set.exclude(pk=self.object.id)
-        context = super().get_context_data(**kwargs)
-        context["feedback_set"] = other_feedback
-        return context
-
-    def get_success_url(self):
-        if self.object.reviewer_submitted:
-            messages.info(
-                self.request,
-                _(
-                    "Your review feedback has been submitted. Thank you for taking the time to serve as a "
-                    "CoMSES Net reviewer!"
-                ),
-            )
-            return self.object.invitation.reviewer.member_profile.get_absolute_url()
-        else:
-            messages.info(
-                self.request,
-                "Your feedback has been saved. Please submit it to the editor when complete.",
-            )
-            return self.object.get_absolute_url()
-
-
-class PeerReviewEditorFeedbackUpdateView(PermissionRequiredMixin, PeerReviewValidationMixin, UpdateView):
-    permission_required = "library.change_peerreview"
-    context_object_name = "review_feedback"
-    form_class = PeerReviewerFeedbackEditorForm
-    template_name = "library/review/feedback/editor_update.jinja"
-    pk_url_kwarg = "feedback_id"
-    queryset = PeerReviewerFeedback.objects.all()
-
-    def get_queryset(self):
-        return super().get_queryset().filter(invitation__slug=self.kwargs["slug"])
-
-    def get_form_kwargs(self):
-        kwargs = super().get_form_kwargs()
-        # set editor to the currently signed in user initiating this action
-        kwargs["editor"] = self.request.user.member_profile
-        return kwargs
-
-    def get_success_url(self):
-        return self.object.invitation.review.get_absolute_url()
-
-
-@api_view(["get"])
-@permission_classes([])
-def list_review_event_log(request, slug):
-    review = get_object_or_404(PeerReview, slug=slug)
-    if not request.user.has_perm("library.change_peerreview"):
-        raise PermissionDenied()
-    queryset = review.event_set.order_by("-date_created")[:10]
-    serializer = PeerReviewEventLogSerializer(queryset, many=True)
-    return Response(serializer.data)
 
 
 class CodebaseFilter(filters.BaseFilterBackend):
@@ -1119,9 +1102,7 @@ class CodebaseReleaseShareViewSet(
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
         if request.accepted_renderer.format == "html":
-            perms = {}
-            add_user_retrieve_perms(instance, perms, request.user)
-            return Response({"release": instance, **perms})
+            return Response(release_page_context(instance, request.user))
         serializer = self.get_serializer(instance)
         return Response(serializer.data)
 
@@ -1198,9 +1179,7 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
         if request.accepted_renderer.format == "html":
-            perms = {}
-            add_user_retrieve_perms(instance, perms, request.user)
-            return Response({"release": instance, **perms})
+            return Response(release_page_context(instance, request.user))
         serializer = self.get_serializer(instance)
         data = add_user_retrieve_perms(instance, serializer.data, request.user)
         return Response(data)
@@ -1257,11 +1236,14 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
         codebase_release = self.get_object()
         review = codebase_release.get_review()
         if review:
-            review.author_resubmitted_changes()
+            form = PeerReviewRevisionForm(request.data)
+            if not form.is_valid():
+                return Response(data=form.errors, status=status.HTTP_400_BAD_REQUEST)
+            review.author_resubmitted_changes(form.cleaned_data["changes_made"])
             if request.accepted_renderer.format == "html":
                 messages.success(request, "Reviewers notified of changes")
                 return HttpResponseRedirect(codebase_release.get_absolute_url())
-            return Response(data=review.status, status=status.HTTP_200_OK)
+            return Response(data={"review_status": review.status}, status=status.HTTP_200_OK)
         else:
             msg = "Must request a review before reviewers can be contacted"
             if request.accepted_renderer.format == "html":
