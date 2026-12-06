@@ -1,17 +1,20 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import patch
 
 from core.tests.base import UserFactory
 from curator.management.commands.doi_mint_parent_codebases import mint_parent_codebases
 from datacite.errors import DataCiteNotFoundError
+from django.conf import settings
 from django.db import connection, connections
 from django.test import TransactionTestCase
 from django.utils import timezone
 from requests.exceptions import Timeout
 
-from library.doi import RELEASE_CLAIM_LEASE, DataCiteApi
-from library.models import CodebaseRelease
+from library.doi import DOI_CLAIM_LEASE, DataCiteApi
+from library.models import Codebase, CodebaseRelease, DataCiteAction
 from library.tasks import schedule_mint_public_doi
 from library.tests.base import CodebaseFactory
 
@@ -29,7 +32,10 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
     def mint(self):
         return self.api.mint_public_doi(CodebaseRelease.objects.get(pk=self.release.pk))
 
-    def test_concurrent_mints_leave_release_editable(self):
+    def assert_concurrent_mints(self, item, field, correction, action):
+        def mint():
+            return self.api.mint_public_doi(type(item).objects.get(pk=item.pk))
+
         posting = Event()
         resume = Event()
 
@@ -41,7 +47,7 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
 
         def worker():
             try:
-                return self.mint()
+                return mint()
             finally:
                 connections.close_all()
 
@@ -51,25 +57,88 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
             first = pool.submit(worker)
             try:
                 self.assertTrue(posting.wait(timeout=15))
-                claim, ok = self.mint()
+                claim, ok = mint()
                 self.assertFalse(ok)
                 self.assertEqual(claim.http_status, 102)
-                self.assertIsNone(CodebaseRelease.objects.get(pk=self.release.pk).doi)
-                self.release.release_notes = "Edited during registration"
-                self.release.save()
+                self.assertIsNone(type(item).objects.get(pk=item.pk).doi)
+                setattr(item, field, correction)
+                item.save()
             finally:
                 resume.set()
             completed, ok = first.result(timeout=15)
         self.assertTrue(ok)
         self.assertEqual(claim.pk, completed.pk)
-        self.release.refresh_from_db()
-        self.assertEqual(self.release.doi, claim.doi)
-        self.assertEqual(self.release.release_notes.raw, "Edited during registration")
-        again, ok = self.mint()
+        item.refresh_from_db()
+        self.assertEqual(item.doi, claim.doi)
+        again, ok = mint()
         self.assertTrue(ok)
         self.assertEqual(again.pk, completed.pk)
+        self.assertEqual(completed.action, action)
+        self.assertEqual(self.registry.public_doi.call_args.kwargs, {"url": item.comses_permanent_url, "doi": item.doi})
         self.registry.public_doi.assert_called_once()
-        self.assertEqual(self.release.datacite_logs.count(), 1)
+        self.assertEqual(item.datacite_logs.count(), 1)
+
+    def test_concurrent_mints_leave_release_editable(self):
+        self.assert_concurrent_mints(
+            self.release, "release_notes", "Edited during registration", DataCiteAction.CREATE_RELEASE_DOI
+        )
+        self.assertEqual(self.release.release_notes.raw, "Edited during registration")
+
+    def test_concurrent_concept_mints_leave_codebase_editable(self):
+        parent = self.release.codebase
+        self.assert_concurrent_mints(parent, "title", "Corrected concept title", DataCiteAction.CREATE_CODEBASE_DOI)
+        self.assertEqual(parent.title, "Corrected concept title")
+        self.assertIn(parent.doi, parent.codemeta_snapshot["identifier"])
+        self.assertEqual(parent.codemeta_snapshot["name"], parent.title)
+        self.release.refresh_from_db()
+        self.assertIsNone(self.release.doi)
+        self.assertFalse(self.release.datacite_logs.exists())
+
+    def test_parent_command_recovers_concept_doi_after_timeout(self):
+        version_doi = f"{settings.DATACITE_PREFIX}/version"
+        self.release.doi = version_doi
+        self.release.save()
+        parent = self.release.codebase
+        remote = {}
+
+        def accept_then_timeout(payload, url, doi):
+            self.assertFalse(connection.in_atomic_block)
+            remote[doi] = {"url": url, "state": "findable"}
+            raise Timeout("response lost after concept registration")
+
+        self.registry.public_doi.side_effect = accept_then_timeout
+        self.registry.get_metadata.side_effect = remote.__getitem__
+        with self.assertRaises(Timeout):
+            mint_parent_codebases(interactive=False, dry_run=False)
+        claim = parent.datacite_logs.get()
+        self.assertIsNone(Codebase.objects.get(pk=parent.pk).doi)
+        self.assertEqual(remote[claim.doi]["url"], parent.comses_permanent_url)
+        mint_parent_codebases(interactive=False, dry_run=False)
+        parent.refresh_from_db()
+        claim.refresh_from_db()
+        self.assertEqual(parent.doi, claim.doi)
+        self.assertEqual(claim.http_status, 200)
+        self.assertEqual(claim.action, DataCiteAction.CREATE_CODEBASE_DOI)
+        self.assertEqual(parent.datacite_logs.count(), 1)
+        self.registry.get_metadata.assert_called_once_with(parent.doi)
+        self.registry.public_doi.assert_called_once()
+        self.release.refresh_from_db()
+        self.assertEqual(self.release.doi, version_doi)
+
+    def test_batch_defers_release_while_concept_registration_is_pending(self):
+        parent = self.release.codebase
+        self.registry.public_doi.side_effect = Timeout()
+        with self.assertRaises(Timeout):
+            self.api.mint_public_doi(parent)
+        self.registry.get_metadata.side_effect = DataCiteNotFoundError()
+        # The batch writes its failed-item report in the current working directory.
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            self.api.mint_pending_dois()
+        self.release.refresh_from_db()
+        self.assertIsNone(self.release.doi)
+        self.assertFalse(self.release.datacite_logs.exists())
+        self.assertEqual(parent.datacite_logs.count(), 1)
+        self.registry.public_doi.assert_called_once()
 
     def test_timeout_after_remote_success_reconciles_claim(self):
         remote = {}
@@ -98,7 +167,7 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
         with self.assertRaises(Timeout):
             self.mint()
         claim = self.release.datacite_logs.get()
-        self.release.datacite_logs.update(timestamp=timezone.now() - RELEASE_CLAIM_LEASE)
+        self.release.datacite_logs.update(timestamp=timezone.now() - DOI_CLAIM_LEASE)
         self.registry.get_metadata.side_effect = DataCiteNotFoundError()
         self.registry.public_doi.side_effect = lambda payload, url, doi: doi
         result, ok = self.mint()

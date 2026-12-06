@@ -108,7 +108,7 @@ def is_valid_doi(doi: str) -> bool:
     return False
 
 
-RELEASE_CLAIM_LEASE = timedelta(minutes=5)
+DOI_CLAIM_LEASE = timedelta(minutes=5)
 
 
 class DataCiteApi:
@@ -195,23 +195,25 @@ class DataCiteApi:
             raise DataCiteError(f"Invalid DataCite metadata: {metadata_dict}")
         return datacite_metadata, metadata_dict
 
-    def _mint_release_doi(self, release_id):
-        """Commit a private DOI candidate before the first irreversible registry call."""
-        action = DataCiteAction.CREATE_RELEASE_DOI
+    def _mint_claimed_doi(self, target: Codebase | CodebaseRelease):
+        """Commit the candidate on the target row before contacting the registry."""
+        is_release = isinstance(target, CodebaseRelease)
+        kind = "release" if is_release else "codebase"
+        action = DataCiteAction.CREATE_RELEASE_DOI if is_release else DataCiteAction.CREATE_CODEBASE_DOI
         with transaction.atomic(durable=True):
-            release = CodebaseRelease.objects.select_for_update().get(pk=release_id)
-            if release.doi:
-                log = release.datacite_logs.filter(action=action, doi=release.doi, http_status=200).first()
-                return log or DataCiteRegistrationLog(release=release, doi=release.doi, http_status=200), True
-            if not release.is_published or not release.peer_reviewed:
+            item = type(target).objects.select_for_update().get(pk=target.pk)
+            if item.doi:
+                log = item.datacite_logs.filter(action=action, doi=item.doi, http_status=200).first()
+                return log or DataCiteRegistrationLog(**{kind: item}, doi=item.doi, http_status=200), True
+            if is_release and (not item.is_published or not item.peer_reviewed):
                 raise ValueError("Only published, peer-reviewed releases are eligible for DOI registration")
-            claim, created = release.datacite_logs.get_or_create(
+            claim, created = item.datacite_logs.get_or_create(
                 action=action,
                 http_status=HTTPStatus.PROCESSING,
                 defaults={"doi": f"{settings.DATACITE_PREFIX}/{uuid4().hex}", "message": "Registration pending"},
             )
 
-        url = release.comses_permanent_url
+        url = item.comses_permanent_url
         try:
             if not created:
                 try:
@@ -222,7 +224,7 @@ class DataCiteApi:
                     renewed = DataCiteRegistrationLog.objects.filter(
                         pk=claim.pk,
                         http_status=HTTPStatus.PROCESSING,
-                        timestamp__lte=timezone.now() - RELEASE_CLAIM_LEASE,
+                        timestamp__lte=timezone.now() - DOI_CLAIM_LEASE,
                     ).update(timestamp=timezone.now())
                     if not renewed:
                         claim.refresh_from_db()
@@ -230,19 +232,18 @@ class DataCiteApi:
                 else:
                     if remote.get("url") != url or remote.get("state") != "findable":
                         raise DataCitePreconditionError(
-                            f"Claimed DOI {claim.doi} does not resolve to the expected public release"
+                            f"Claimed DOI {claim.doi} does not resolve to the expected public {kind}"
                         )
                     # The metadata may have been edited while the POST was in flight.
                     # An unknown hash leaves the record eligible for metadata synchronization.
-                    return self._finish_release_registration(release_id, claim, metadata_hash="")
+                    return self._finish_registration(item, claim, metadata_hash="")
 
-            metadata, payload = self._validate_metadata(release.datacite)
+            metadata, payload = self._validate_metadata(item.datacite)
             registered = self.datacite_client.public_doi(payload, url=url, doi=claim.doi)
             if registered != claim.doi:
                 raise DataCiteError(f"DataCite returned an unexpected DOI for {claim.doi}")
         except DataCiteError as exc:
-            log = self._save_log_record(
-                release=release,
+            log = item.datacite_logs.create(
                 action=action,
                 doi=claim.doi,
                 message=str(exc),
@@ -250,79 +251,40 @@ class DataCiteApi:
                 metadata_hash=claim.metadata_hash,
             )
             return log, False
-        return self._finish_release_registration(release_id, claim, metadata.hash())
+        return self._finish_registration(item, claim, metadata.hash())
 
     @staticmethod
     @transaction.atomic
-    def _finish_release_registration(release_id, claim, metadata_hash):
-        release = CodebaseRelease.objects.select_for_update().get(pk=release_id)
-        if release.doi and release.doi != claim.doi:
-            raise ValueError(f"Release {release_id} already has a different DOI")
-        if not release.doi:
-            release.doi = claim.doi
-            release.save(update_fields=["doi", "codemeta_snapshot", "last_modified"])
+    def _finish_registration(target, claim, metadata_hash):
+        item = type(target).objects.select_for_update().get(pk=target.pk)
+        if item.doi and item.doi != claim.doi:
+            raise ValueError(f"{type(item).__name__} {item.pk} already has a different DOI")
+        if not item.doi:
+            item.doi = claim.doi
+            fields = ["doi", "codemeta_snapshot", "last_modified"]
+            if isinstance(item, Codebase):
+                # A concept DOI appears in the parent CodeMeta and in release DataCite
+                # relations, but does not change any release CodeMeta snapshots.
+                item.save(update_fields=fields, rebuild_release_metadata=False)
+            else:
+                item.save(update_fields=fields)
         claim.refresh_from_db()
         if claim.http_status == HTTPStatus.PROCESSING:
             claim.http_status = HTTPStatus.OK
-            claim.message = "Registered public release DOI"
+            claim.message = "Registered public DOI"
             claim.metadata_hash = metadata_hash
             claim.timestamp = timezone.now()
             claim.save(update_fields=["http_status", "message", "metadata_hash", "timestamp"])
         return claim, True
 
     def mint_public_doi(self, codebase_or_release: Codebase | CodebaseRelease):
-        """
-        Mint a public DOI for the given codebase or release.
-
-
-        Args:
-            codebase_or_release (Codebase | CodebaseRelease): The codebase or release for which to mint a DOI.
-
-        Returns:
-            tuple: A tuple containing the DOI and a boolean indicating if the minting was successful.
-        """
+        """Return the registration log and whether this object's public DOI is assigned."""
         if self.dry_run:
-            return (
-                DataCiteRegistrationLog.objects.mock(codebase_or_release),
-                True,
-            )
-        if isinstance(codebase_or_release, CodebaseRelease):
-            log, ok = self._mint_release_doi(codebase_or_release.pk)
-            if ok:
-                codebase_or_release.doi = log.doi
-            return log, ok
-
-        # clear cached datacite property to ensure it is fresh
-        if hasattr(codebase_or_release, "datacite"):
-            del codebase_or_release.datacite
-
-        doi = "Unassigned"
-        http_status = 200
-        message = "Minted new DOI successfully."
-
-        datacite_metadata = codebase_or_release.datacite
-
-        try:
-            datacite_metadata, metadata_dict = self._validate_metadata(datacite_metadata)
-            doi = self.datacite_client.public_doi(metadata_dict, url=codebase_or_release.permanent_url)
-            codebase_or_release.doi = doi
-            codebase_or_release.save()
-        except DataCiteError as e:
-            logger.error(e)
-            message = str(e)
-            http_status = self.DATACITE_ERRORS_TO_STATUS_CODE[type(e)]
-
-        # refresh DataCiteMetadata to include new DOI in hash
-        del codebase_or_release.datacite
-        datacite_metadata = codebase_or_release.datacite
-        log_record_dict = {
-            "doi": doi,
-            "http_status": http_status,
-            "message": message,
-            "metadata_hash": datacite_metadata.hash(),
-        }
-        log_record_dict.update(codebase=codebase_or_release, action=DataCiteAction.CREATE_CODEBASE_DOI)
-        return self._save_log_record(**log_record_dict), http_status == 200
+            return DataCiteRegistrationLog.objects.mock(codebase_or_release), True
+        log, ok = self._mint_claimed_doi(codebase_or_release)
+        if ok:
+            codebase_or_release.doi = log.doi
+        return log, ok
 
     @classmethod
     def is_metadata_stale(cls, codebase_or_release: Codebase | CodebaseRelease):
@@ -613,10 +575,11 @@ class DataCiteApi:
                     invalid_releases.append(
                         (
                             release,
-                            mint_codebase_doi_log,
+                            mint_codebase_doi_log.http_status,
                             "Unable to mint DOI for parent codebase",
                         )
                     )
+                    continue
 
             """
             Mint DOI for release
