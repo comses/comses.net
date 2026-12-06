@@ -1,5 +1,6 @@
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from abc import ABC, abstractmethod
+import hashlib
 import json
 import requests
 import yaml
@@ -497,16 +498,6 @@ class BaseCodebaseReleaseFsApi(ABC):
     def _create_msg_group(self):
         return MessageGroup()
 
-    def validate_bagit(self, sip_bag=None):
-        bag = sip_bag or self.get_or_create_sip_bag()
-        try:
-            bag.validate()
-        except bagit.BagValidationError as e:
-            logger.exception(e)
-
-        for path, fixity in bag.entries.items():
-            logger.info("path %s with md5 %s", path, fixity)
-
     @classmethod
     def initialize(
         cls,
@@ -575,16 +566,16 @@ class BaseCodebaseReleaseFsApi(ABC):
             if force:
                 self.rebuild_metadata()
             elif not self.archivepath.exists():
-                self._replace_archive_from_aip()
+                self._publish_verified_archive(bagit.Bag(str(self.aip_dir)))
             return
         if self.archivepath.exists():
             raise FileNotFoundError(self.aip_dir)
 
         self.create_or_update_metadata_files(force=force)
-        bag = self.get_or_create_sip_bag(self.bagit_info)
-        self.validate_bagit(bag)
-        self.build_aip()
-        self._replace_archive_from_aip()
+        # The draft already has a BagIt declaration. Do not re-bag a malformed submission.
+        bag = bagit.Bag(str(self.sip_dir))
+        bag.save(manifests=True)
+        self._publish_verified_archive(bag)
 
     def build_review_archive(self):
         self.create_or_update_codemeta(force=True)
@@ -641,39 +632,92 @@ class BaseCodebaseReleaseFsApi(ABC):
         bag.save(manifests=True)
         return bag
 
-    def build_aip(self, sip_dir: Optional[str] = None):
-        logger.info("building aip")
-        if sip_dir is None:
-            sip_dir = str(self.sip_dir)
-        with TemporaryDirectory(dir=self.rootdir) as staging:
-            snapshot = Path(staging, "aip")
-            shutil.copytree(sip_dir, snapshot)
-            snapshot.rename(self.aip_dir)
-
-    def build_archive_at_dest(self, dest):
+    def build_archive_at_dest(self, dest, contents_dir=None):
         logger.info("building archive")
-        if self.aip_contents_dir.exists():
+        contents_dir = self.aip_contents_dir if contents_dir is None else contents_dir
+        if contents_dir.is_dir():
             with zipfile.ZipFile(dest, "w") as archive:
-                for root_path, dirs, file_paths in os.walk(str(self.aip_contents_dir)):
+                for root_path, dirs, file_paths in os.walk(contents_dir):
                     for file_path in file_paths:
                         path = Path(root_path, file_path)
-                        archive.write(
-                            str(path),
-                            arcname=str(path.relative_to(self.aip_contents_dir)),
-                        )
+                        archive.write(path, arcname=path.relative_to(contents_dir))
             logger.info("building archive succeeded")
             return True
         else:
             logger.error("building archive failed - no aip directory")
             return False
 
-    def _replace_archive_from_aip(self):
-        # nginx can continue serving the previous complete ZIP while the replacement is written.
+    @staticmethod
+    def _payload_checksums(bag):
+        return {
+            path: {algorithm: digest.lower() for algorithm, digest in hashes.items()}
+            for path, hashes in bag.payload_entries().items()
+        }
+
+    @staticmethod
+    def _checksums(stream, algorithms):
+        hashes = {algorithm: hashlib.new(algorithm) for algorithm in algorithms}
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            for digest in hashes.values():
+                digest.update(chunk)
+        return {algorithm: digest.hexdigest() for algorithm, digest in hashes.items()}
+
+    @classmethod
+    def _verify_zip(cls, archive_path, expected):
+        remaining = expected.copy()
+        with zipfile.ZipFile(archive_path) as archive:
+            for entry in archive.infolist():
+                checksums = remaining.pop("data/" + entry.filename, None)
+                if checksums is None:
+                    raise bagit.BagValidationError(f"Unexpected or duplicate ZIP member: {entry.filename}")
+                with archive.open(entry) as stream:
+                    if cls._checksums(stream, checksums) != checksums:
+                        raise bagit.BagValidationError(f"ZIP checksum mismatch: {entry.filename}")
+        if remaining:
+            raise bagit.BagValidationError(f"Missing ZIP member: {next(iter(remaining))}")
+
+    def _publish_verified_archive(self, bag, generated=()):
+        # Capture the trusted checksums before regenerating any manifest.
+        bag.validate()
+        expected = self._payload_checksums(bag)
+        changes = []
+        for path in generated:
+            key = "data/" + path.name
+            with path.open("rb") as stream:
+                checksums = self._checksums(stream, bag.algorithms)
+            if expected.get(key) != checksums:
+                changes.append(path)
+                expected[key] = checksums
+
         with TemporaryDirectory(dir=self.rootdir) as staging:
-            archive = Path(staging, "archive.zip")
-            if not self.build_archive_at_dest(archive):
-                raise FileNotFoundError(self.aip_contents_dir)
-            archive.replace(self.archivepath)
+            staging = Path(staging)
+            snapshot = Path(bag.path)
+            if changes or snapshot != self.aip_dir:
+                snapshot = staging / "aip"
+                shutil.copytree(bag.path, snapshot)
+                for path in changes:
+                    shutil.copy2(path, snapshot / "data" / path.name)
+                candidate = bagit.Bag(str(snapshot))
+                if changes:
+                    candidate.save(manifests=True)
+                if self._payload_checksums(candidate) != expected:
+                    raise bagit.BagValidationError("Candidate manifest differs from the expected release payload")
+                candidate.validate()
+
+            archive = staging / "archive.zip"
+            if not self.build_archive_at_dest(archive, snapshot / "data"):
+                raise FileNotFoundError(snapshot / "data")
+            self._verify_zip(archive, expected)
+
+            with ExitStack() as rollback:
+                if snapshot != self.aip_dir:
+                    if self.aip_dir.exists():
+                        previous = self.aip_dir.rename(staging / "previous-aip")
+                        rollback.callback(previous.rename, self.aip_dir)
+                    snapshot.rename(self.aip_dir)
+                    rollback.callback(self.aip_dir.rename, snapshot)
+                archive.replace(self.archivepath)
+                rollback.pop_all()
 
     def create_or_update_metadata_files(self, force=False):
         written = []
@@ -693,13 +737,7 @@ class BaseCodebaseReleaseFsApi(ABC):
             if self.archivepath.exists():
                 raise FileNotFoundError(self.aip_dir)
             return
-        # The AIP owns the published payload. Never recopy code or documentation from staging.
-        for path in written:
-            dest = self.aip_contents_dir / path.name
-            if not dest.exists() or not filecmp.cmp(path, dest, shallow=False):
-                shutil.copy2(path, dest)
-        bagit.Bag(str(self.aip_dir)).save(manifests=True)
-        self._replace_archive_from_aip()
+        self._publish_verified_archive(bagit.Bag(str(self.aip_dir)), written)
 
 
 class CodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):

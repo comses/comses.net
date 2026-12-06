@@ -132,6 +132,77 @@ class PublishedMetadataEditTests(TestCase):
             self.assertEqual(yaml.safe_load(archive.read("CITATION.cff"))["title"], self.parent.title)
         self.assertEqual(before, payload_digests())
 
+    def test_damaged_archived_source_preserves_manifest_and_download(self):
+        self.release.publish()
+        api = self.release.get_fs_api()
+        manifests = {p: p.read_bytes() for p in api.aip_dir.glob("*manifest-*.txt")}
+        self.assertTrue(manifests)
+        old_zip = api.archivepath.read_bytes()
+        old_record = (api.aip_contents_dir / "codemeta.json").read_bytes()
+        source = api.aip_contents_dir / "code/some_code_file.py"
+        original = source.read_bytes()
+        source.write_bytes(b"X" * len(original))
+
+        with self.captureOnCommitCallbacks(execute=False):
+            response = self.client.patch(
+                self.parent.get_absolute_url(),
+                {"title": "Corrected title"},
+                format="json",
+                HTTP_ACCEPT="application/json",
+            )
+        self.assertEqual(response.status_code, 200)
+        with self.assertRaisesRegex(bagit.BagValidationError, "some_code_file.py"):
+            update_fs_release_metadata.call_local(self.release.pk)
+        self.assertEqual({p: p.read_bytes() for p in manifests}, manifests)
+        self.assertEqual((api.aip_contents_dir / "codemeta.json").read_bytes(), old_record)
+        self.assertEqual(api.archivepath.read_bytes(), old_zip)
+
+        source.write_bytes(original)
+        update_fs_release_metadata.call_local(self.release.pk)
+        with ZipFile(api.archivepath) as archive:
+            self.assertEqual(json.loads(archive.read("codemeta.json"))["name"], "Corrected title")
+            self.assertEqual(archive.read("code/some_code_file.py"), original)
+
+    def test_candidate_zip_checksum_failure_preserves_published_package(self):
+        self.release.publish()
+        api = self.release.get_fs_api()
+        old_zip = api.archivepath.read_bytes()
+        old_files = {p: p.read_bytes() for p in api.aip_dir.rglob("*") if p.is_file()}
+        self.parent.title = "Pending correction"
+        self.parent.save()
+        original_write = ZipFile.write
+
+        def write_changed_member(archive, path, arcname):
+            if str(arcname) == "code/some_code_file.py":
+                archive.writestr(str(arcname), b"incorrect bytes with a valid ZIP CRC")
+            else:
+                original_write(archive, path, arcname=arcname)
+
+        with (
+            patch.object(ZipFile, "write", write_changed_member),
+            self.assertRaisesRegex(bagit.BagValidationError, "ZIP checksum mismatch: code/some_code_file.py"),
+        ):
+            update_fs_release_metadata.call_local(self.release.pk)
+        self.assertEqual(api.archivepath.read_bytes(), old_zip)
+        self.assertEqual({p: p.read_bytes() for p in api.aip_dir.rglob("*") if p.is_file()}, old_files)
+
+    def test_publication_aborts_on_bagit_validation_error(self):
+        api = self.release.get_fs_api()
+        save = bagit.Bag.save
+
+        def damage_after_manifest(bag, **kwargs):
+            save(bag, **kwargs)
+            source = api.sip_contents_dir / "code/some_code_file.py"
+            source.write_bytes(b"X" * source.stat().st_size)
+
+        with patch.object(bagit.Bag, "save", damage_after_manifest):
+            with self.assertRaisesRegex(bagit.BagValidationError, "some_code_file.py"):
+                self.release.publish()
+        self.release.refresh_from_db()
+        self.assertFalse(self.release.is_published)
+        self.assertFalse(api.aip_dir.exists())
+        self.assertFalse(api.archivepath.exists())
+
     def test_full_editor_submission_preserves_assigned_doi(self):
         doi = f"{settings.DATACITE_PREFIX}/model.1"
         self.release.doi = doi
