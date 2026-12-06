@@ -119,8 +119,18 @@ class PublishedMetadataEditTests(TestCase):
         update_fs_release_metadata.call_local(self.release.pk)
         self.assertEqual(hashlib.sha256(api.archivepath.read_bytes()).digest(), archive_digest)
         api.archivepath.unlink()
-        api.build_archive()
+        api.build_published_archive()
         self.assertEqual(hashlib.sha256(api.archivepath.read_bytes()).digest(), archive_digest)
+
+        self.parent.title = "Title corrected during recovery"
+        self.parent.save()
+        self.release.refresh_from_db()
+        api.archivepath.unlink()
+        self.release.get_fs_api().build_published_archive(force=True)
+        with ZipFile(api.archivepath) as archive:
+            self.assertEqual(json.loads(archive.read("codemeta.json"))["name"], self.parent.title)
+            self.assertEqual(yaml.safe_load(archive.read("CITATION.cff"))["title"], self.parent.title)
+        self.assertEqual(before, payload_digests())
 
     def test_full_editor_submission_preserves_assigned_doi(self):
         doi = f"{settings.DATACITE_PREFIX}/model.1"

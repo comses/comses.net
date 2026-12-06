@@ -570,12 +570,20 @@ class BaseCodebaseReleaseFsApi(ABC):
         return False
 
     def build_published_archive(self, force=False):
-        self.create_or_update_codemeta(force=force)
-        self.create_or_update_citation_cff(force=force)
-        self.create_or_update_license(force=force)
+        if self.aip_dir.exists():
+            if force:
+                self.rebuild_metadata()
+            elif not self.archivepath.exists():
+                self._replace_archive_from_aip()
+            return
+        if self.archivepath.exists():
+            raise FileNotFoundError(self.aip_dir)
+
+        self.create_or_update_metadata_files(force=force)
         bag = self.get_or_create_sip_bag(self.bagit_info)
         self.validate_bagit(bag)
-        self.build_archive(force=force)
+        self.build_aip()
+        self._replace_archive_from_aip()
 
     def build_review_archive(self):
         self.create_or_update_codemeta(force=True)
@@ -657,15 +665,6 @@ class BaseCodebaseReleaseFsApi(ABC):
         else:
             logger.error("building archive failed - no aip directory")
             return False
-
-    def build_archive(self, force=False):
-        if self.archivepath.exists():
-            if force:
-                self.rebuild_metadata()
-            return
-        if not self.aip_dir.exists():
-            self.build_aip()
-        self._replace_archive_from_aip()
 
     def _replace_archive_from_aip(self):
         # nginx can continue serving the previous complete ZIP while the replacement is written.
