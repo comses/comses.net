@@ -10,7 +10,7 @@ The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHOULD**, **SHOULD NOT**, 
 This specification applies to:
 
 - `Codebase`, the concept-level record for a computational model;
-- `CodebaseRelease`, an immutable-after-publication version of that model;
+- `CodebaseRelease`, a version of that model with a frozen submitted payload after publication;
 - contributor, programming-language, platform, license, and tag relations;
 - cached CodeMeta snapshots and metadata files in release packages; and
 - CFF and DataCite records derived from the authoritative records.
@@ -47,19 +47,19 @@ The registry below describes the persisted metadata contract. Fields used only f
 
 | Field                         | Cardinality  | Mutability              | Meaning and constraints                                                                                             |
 |-------------------------------|--------------|-------------------------|---------------------------------------------------------------------------------------------------------------------|
-| `title`                       | exactly one  | draft-editable          | Human-readable model title; maximum 300 characters.                                                                 |
-| `description`                 | exactly one  | draft-editable          | Markdown source describing the model. External metadata uses the raw Markdown value.                                |
-| `summary`                     | zero or one  | draft-editable          | Short description; maximum 500 characters.                                                                          |
+| `title`                       | exactly one  | editable                | Human-readable model title; maximum 300 characters.                                                                 |
+| `description`                 | exactly one  | editable                | Markdown source describing the model. External metadata uses the raw Markdown value.                                |
+| `summary`                     | zero or one  | editable                | Short description; maximum 500 characters.                                                                          |
 | `identifier`                  | exactly one  | stable                  | Unique local concept identifier.                                                                                    |
 | `doi`                         | zero or one  | immutable once assigned | DOI for the concept encompassing all versions.                                                                      |
-| `repository_url`              | zero or one  | draft-editable          | Valid source repository URL. An active managed Git remote takes precedence when deriving `codeRepository`.          |
-| `video_source_url`            | zero or one  | draft-editable          | Valid URL for a model video; current presentation support is limited to YouTube URLs.                               |
-| `replication_text`            | zero or one  | draft-editable          | Citation, DOI, or URL for the model being replicated.                                                               |
-| `references_text`             | zero or one  | draft-editable          | Related publication citations or DOIs.                                                                              |
-| `associated_publication_text` | zero or one  | draft-editable          | Publication directly associated with the model.                                                                     |
-| `tags`                        | zero or more | draft-editable          | Controlled or curated topical keywords. Serialized ordering MUST be deterministic.                                  |
-| `relationships`               | zero or more | draft-editable          | Structured links to other resolvable entities. Each item MUST preserve its relationship type and target identifier. |
-| `media`                       | zero or more | draft-editable          | Structured metadata for codebase-level media. Stored paths and file storage MUST remain consistent.                 |
+| `repository_url`              | zero or one  | editable                | Valid source repository URL. An active managed Git remote takes precedence when deriving `codeRepository`.          |
+| `video_source_url`            | zero or one  | editable                | Valid URL for a model video; current presentation support is limited to YouTube URLs.                               |
+| `replication_text`            | zero or one  | editable                | Citation, DOI, or URL for the model being replicated.                                                               |
+| `references_text`             | zero or one  | editable                | Related publication citations or DOIs.                                                                              |
+| `associated_publication_text` | zero or one  | editable                | Publication directly associated with the model.                                                                     |
+| `tags`                        | zero or more | editable                | Controlled or curated topical keywords. Serialized ordering MUST be deterministic.                                  |
+| `relationships`               | zero or more | editable                | Structured links to other resolvable entities. Each item MUST preserve its relationship type and target identifier. |
+| `media`                       | zero or more | editable                | Structured metadata for codebase-level media. Stored paths and file storage MUST remain consistent.                 |
 | `first_published_at`          | zero or one  | system-managed          | Timestamp of first publication; once established it MUST be preserved.                                              |
 | `last_published_on`           | zero or one  | system-managed          | Timestamp of the most recent publication event.                                                                     |
 
@@ -71,17 +71,17 @@ The registry below describes the persisted metadata contract. Fields used only f
 | `identifier`         | zero or one                 | stable when present         | Additional unique identifier retained for legacy or imported records; normal release routing uses the parent codebase and version.             |
 | `version_number`     | exactly one                 | immutable after publication | Semantic version unique within the parent codebase.                                                                                            |
 | `doi`                | zero or one                 | immutable once assigned     | DOI identifying only this release.                                                                                                             |
-| `release_notes`      | zero or one                 | draft-editable              | Markdown source describing version-specific changes or run conditions; maximum 2,048 characters.                                               |
-| `summary`            | zero or one                 | draft-editable              | Version-specific short description; maximum 1,000 characters.                                                                                  |
-| `license`            | exactly one for publication | draft-editable              | Software license selected from the license registry.                                                                                           |
-| `os`                 | exactly one for publication | draft-editable              | Supported operating-system category from the model choices.                                                                                    |
-| `release_languages`  | one or more for publication | draft-editable              | Programming languages, with optional language versions.                                                                                        |
-| `platform_tags`      | zero or more                | draft-editable              | Runtime frameworks or platforms; output ordering MUST be deterministic.                                                                        |
-| `dependencies`       | zero or more                | draft-editable              | Structured dependency records. Recognized keys include identifier, name, version, package system, operating system, and URL.                   |
-| `contributors`       | one or more for publication | draft-editable              | Ordered release contributors with roles and citation inclusion state. Person, organization, ORCID, and affiliation identity MUST be preserved. |
-| `input_data_url`     | zero or one                 | draft-editable              | Valid permanent landing-page URL for input data used by the model.                                                                             |
-| `output_data_url`    | zero or one                 | draft-editable              | Valid permanent landing-page URL for output data produced by the model.                                                                        |
-| `embargo_end_date`   | zero or one                 | draft-editable              | End of an applicable release embargo.                                                                                                          |
+| `release_notes`      | zero or one                 | editable                    | Markdown source describing version-specific changes or run conditions; maximum 2,048 characters.                                               |
+| `summary`            | zero or one                 | editable                    | Version-specific short description; maximum 1,000 characters.                                                                                  |
+| `license`            | exactly one for publication | editable                    | Software license selected from the license registry.                                                                                           |
+| `os`                 | exactly one for publication | editable                    | Supported operating-system category from the model choices.                                                                                    |
+| `release_languages`  | one or more for publication | editable                    | Programming languages, with optional language versions.                                                                                        |
+| `platform_tags`      | zero or more                | editable                    | Runtime frameworks or platforms; output ordering MUST be deterministic.                                                                        |
+| `dependencies`       | zero or more                | editable                    | Structured dependency records. Recognized keys include identifier, name, version, package system, operating system, and URL.                   |
+| `contributors`       | one or more for publication | editable                    | Ordered release contributors with roles and citation inclusion state. Person, organization, ORCID, and affiliation identity MUST be preserved. |
+| `input_data_url`     | zero or one                 | editable                    | Valid permanent landing-page URL for input data used by the model.                                                                             |
+| `output_data_url`    | zero or one                 | editable                    | Valid permanent landing-page URL for output data produced by the model.                                                                        |
+| `embargo_end_date`   | zero or one                 | editable                    | End of an applicable release embargo.                                                                                                          |
 | `first_published_at` | zero or one                 | system-managed              | Timestamp of the release's first publication.                                                                                                  |
 | `last_published_on`  | zero or one                 | system-managed              | Timestamp of its current publication event.                                                                                                    |
 | `peer_reviewed`      | exactly one                 | system-managed              | Whether this release completed the configured review process.                                                                                  |
@@ -105,7 +105,7 @@ All external inputs, including URLs and imported metadata, MUST be validated by 
 
 The release states are `draft`, `under_review`, `review_complete`, `published`, and `unpublished`. State transitions MUST be explicit, auditable, and safe to retry.
 
-A published release is an archival object. Its metadata and files MUST NOT be edited in place. Corrections or substantive changes require a new release with a new version number. A published release DOI MUST continue to resolve to the metadata for that exact version.
+A published release is an archival object. Its submitted file names and bytes MUST remain fixed, including source code, documentation, and data. Changes to the submitted payload require a new version. Authorized corrections to descriptive metadata or contributors MAY refresh the public record and generated package files. The ZIP digest can change when those generated files change. A published release DOI MUST continue to resolve to the metadata for that exact version.
 
 Unpublishing changes public visibility; it does not authorize destructive rewriting of the formerly published record or reuse of its DOI or version.
 
@@ -199,7 +199,7 @@ Every metadata schema change MUST include:
 - serializer or form validation for externally supplied values;
 - an update to this specification and the applicable crosswalk;
 - regression tests for persistence, lifecycle copying or resetting, external serialization, and permissions where relevant;
-- verification that published records are not rewritten in place; and
+- verification that metadata corrections preserve published payload digests and version identity; and
 - a migration or rebuild plan when existing snapshots, packages, search documents, or DOI metadata are affected.
 
 Tests for a new optional field MUST use a non-empty representative value. Round-trip or crosswalk tests MUST assert meaning as well as syntactic schema validity. Retry tests are REQUIRED for background operations that can affect published metadata or packages.

@@ -636,12 +636,13 @@ class BaseCodebaseReleaseFsApi(ABC):
         logger.info("building aip")
         if sip_dir is None:
             sip_dir = str(self.sip_dir)
-        shutil.rmtree(str(self.aip_dir), ignore_errors=True)
-        shutil.copytree(sip_dir, str(self.aip_dir))
+        with TemporaryDirectory(dir=self.rootdir) as staging:
+            snapshot = Path(staging, "aip")
+            shutil.copytree(sip_dir, snapshot)
+            snapshot.rename(self.aip_dir)
 
     def build_archive_at_dest(self, dest):
         logger.info("building archive")
-        self.build_aip()
         if self.aip_contents_dir.exists():
             with zipfile.ZipFile(dest, "w") as archive:
                 for root_path, dirs, file_paths in os.walk(str(self.aip_contents_dir)):
@@ -658,19 +659,47 @@ class BaseCodebaseReleaseFsApi(ABC):
             return False
 
     def build_archive(self, force=False):
-        if not self.archivepath.exists() or force:
-            self.build_archive_at_dest(dest=str(self.archivepath))
+        if self.archivepath.exists():
+            if force:
+                self.rebuild_metadata()
+            return
+        if not self.aip_dir.exists():
+            self.build_aip()
+        self._replace_archive_from_aip()
+
+    def _replace_archive_from_aip(self):
+        # nginx can continue serving the previous complete ZIP while the replacement is written.
+        with TemporaryDirectory(dir=self.rootdir) as staging:
+            archive = Path(staging, "archive.zip")
+            if not self.build_archive_at_dest(archive):
+                raise FileNotFoundError(self.aip_contents_dir)
+            archive.replace(self.archivepath)
 
     def create_or_update_metadata_files(self, force=False):
-        self.create_or_update_codemeta(force=force)
-        self.create_or_update_citation_cff(force=force)
-        self.create_or_update_license(force=force)
+        written = []
+        if self.create_or_update_codemeta(force=force):
+            written.append(self.codemeta_path)
+        if self.create_or_update_citation_cff(force=force):
+            written.append(self.cff_path)
+        elif force and self.release.is_published and (self.aip_contents_dir / self.cff_path.name).exists():
+            raise ValueError("Cannot refresh the published archive with a stale CITATION.cff")
+        if self.create_or_update_license(force=force):
+            written.append(self.license_path)
+        return written
 
     def rebuild_metadata(self):
-        self.create_or_update_metadata_files(force=True)
-        # only rebuild the archive package if it already exists
-        if self.aip_dir.exists():
-            self.build_archive(force=True)
+        written = self.create_or_update_metadata_files(force=True)
+        if not self.aip_dir.exists():
+            if self.archivepath.exists():
+                raise FileNotFoundError(self.aip_dir)
+            return
+        # The AIP owns the published payload. Never recopy code or documentation from staging.
+        for path in written:
+            dest = self.aip_contents_dir / path.name
+            if not dest.exists() or not filecmp.cmp(path, dest, shallow=False):
+                shutil.copy2(path, dest)
+        bagit.Bag(str(self.aip_dir)).save(manifests=True)
+        self._replace_archive_from_aip()
 
 
 class CodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
@@ -773,10 +802,7 @@ class CodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
     def rebuild(self) -> MessageGroup:
         """rebuild the submission package and archive if it already exists"""
         msgs = self.build_sip()
-        self.create_or_update_metadata_files(force=True)
-        # only rebuild the archive package if it already exists
-        if self.aip_dir.exists():
-            self.build_archive(force=True)
+        self.rebuild_metadata()
         return msgs
 
     def clear_category(self, category: FileCategories):
@@ -1128,8 +1154,8 @@ class CodebaseGitRepositoryApi:
         releases = codebase.mirrorable_releases()
         for release in releases:
             release_fs_api = release.get_fs_api()
-            sip_storage = release_fs_api.get_sip_storage()
-            for file in sip_storage.list(absolute=True):
+            aip_storage = release_fs_api.get_aip_storage()
+            for file in aip_storage.list(absolute=True):
                 if file.stat().st_size > cls.FILE_SIZE_LIMIT:
                     file_size_mb = file.stat().st_size / cls.MEGABYTE
                     raise ValidationError(
@@ -1185,12 +1211,14 @@ class CodebaseGitRepositoryApi:
         starting from a clean directory by removing all files except .git/
         """
         release_fs_api: CodebaseReleaseFsApi = release.get_fs_api()
-        sip_storage = release_fs_api.get_sip_storage()
+        if not release_fs_api.aip_contents_dir.is_dir():
+            raise FileNotFoundError(release_fs_api.aip_contents_dir)
+        aip_storage = release_fs_api.get_aip_storage()
         self.clear_existing_files()
-        # copy over files from the sip storage and add to the index
+        # copy over files from the published archive storage and add to the index
         # FIXME: consider moving this copy all operation to the CodebaseReleaseStorage class
-        for file in sip_storage.list(absolute=True):
-            rel_path = file.relative_to(sip_storage.location)
+        for file in aip_storage.list(absolute=True):
+            rel_path = file.relative_to(aip_storage.location)
             dest_path = self.repo_dir / rel_path
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(file, dest_path)
@@ -1202,11 +1230,11 @@ class CodebaseGitRepositoryApi:
         Otherwise, generate one from a template
         """
         release_fs_api: CodebaseReleaseFsApi = release.get_fs_api()
-        sip_storage = release_fs_api.get_sip_storage()
+        aip_storage = release_fs_api.get_aip_storage()
         readme_pattern = re.compile(
             r"(?i)^readme(?:\.(?:markdown|mdown|mkdn|md|textile|rdoc|org|creole|mediawiki|wiki|rst|asciidoc|adoc|asc|pod|txt))?$"
         )
-        for file in sip_storage.list(absolute=True):
+        for file in aip_storage.list(absolute=True):
             # check for an existing readme and duplicate it to the repo root
             # for github to recognize. Otherwise, we'll generate one later
             if readme_pattern.match(file.name):

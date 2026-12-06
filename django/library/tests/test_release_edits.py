@@ -1,0 +1,195 @@
+import hashlib
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest.mock import patch
+from uuid import uuid4
+from zipfile import ZipFile
+
+import bagit
+import yaml
+from core.tests.base import UserFactory
+from django.conf import settings
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import connections
+from django.test import TestCase, TransactionTestCase
+from django.urls import reverse
+from rest_framework.test import APIClient
+
+from library.models import OS, Codebase
+from library.tasks import update_fs_release_metadata
+from library.tests.base import CodebaseFactory, ReleaseSetup
+
+
+class PublishedMetadataEditTests(TestCase):
+    def setUp(self):
+        self.owner = UserFactory().create(first_name="Alex", last_name="Modeler")
+        self.parent = CodebaseFactory(submitter=self.owner).create()
+        self.release = ReleaseSetup.setUpPublishableDraftRelease(self.parent)
+        self.client = APIClient()
+        self.client.force_authenticate(self.owner)
+        self.url = self.release.get_absolute_url()
+
+    def test_workflow_fields_are_server_owned(self):
+        fields = {"doi": "10.1234/incorrect", "status": "published", "peerReviewed": True}
+        for suffix in ("", "?edit"):
+            response = self.client.patch(self.url + suffix, fields, format="json", HTTP_ACCEPT="application/json")
+            self.assertEqual(response.status_code, 200, response.data)
+            self.release.refresh_from_db()
+            self.assertIsNone(self.release.doi)
+            self.assertFalse(self.release.peer_reviewed)
+            self.assertFalse(self.release.is_published)
+
+    def test_published_corrections_preserve_payload(self):
+        doi = f"{settings.DATACITE_PREFIX}/published"
+        self.release.doi = doi
+        self.release.publish()
+        api = self.release.get_fs_api()
+        generated = {"codemeta.json", "CITATION.cff", "LICENSE"}
+
+        def payload_digests():
+            with ZipFile(api.archivepath) as archive:
+                return {
+                    name: hashlib.sha256(archive.read(name)).digest()
+                    for name in archive.namelist()
+                    if name not in generated
+                }
+
+        before = payload_digests()
+        self.assertIn("code/some_code_file.py", before)
+        self.assertIn("docs/some_doc_file.md", before)
+        # Staging is not the authority for a published payload.
+        (api.sip_contents_dir / "docs/some_doc_file.md").write_text("staging only")
+        with (
+            patch(
+                "library.tasks.update_fs_release_metadata", side_effect=update_fs_release_metadata.call_local
+            ) as refresh,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            response = self.client.patch(
+                self.parent.get_absolute_url(),
+                {"title": "Corrected title", "peerReviewed": True, "doi": "10.1234/incorrect"},
+                format="json",
+                HTTP_ACCEPT="application/json",
+            )
+        refresh.assert_called_once_with(self.release.pk)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.parent.refresh_from_db()
+        self.assertFalse(self.parent.peer_reviewed)
+        self.assertIsNone(self.parent.doi)
+        self.assertEqual(before, payload_digests())
+        with ZipFile(api.archivepath) as archive:
+            self.assertEqual(json.loads(archive.read("codemeta.json"))["name"], "Corrected title")
+
+        contributor = {
+            "givenName": "River",
+            "familyName": "Author",
+            "type": "person",
+            "email": "river@example.org",
+            "user": None,
+        }
+        with (
+            patch(
+                "library.tasks.update_fs_release_metadata", side_effect=update_fs_release_metadata.call_local
+            ) as refresh,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            response = self.client.put(
+                self.url + "contributors/",
+                [{"contributor": contributor, "includeInCitation": True, "roles": ["author"]}],
+                format="json",
+                HTTP_ACCEPT="application/json",
+            )
+        refresh.assert_called_once_with(self.release.pk)
+        self.assertEqual(response.status_code, 204, response.data)
+        self.release.refresh_from_db()
+        direct = self.client.get(self.url, HTTP_ACCEPT="application/ld+json").json()
+        self.assertEqual(direct["author"][0]["familyName"], "Author")
+        detail = self.client.get(self.url, HTTP_ACCEPT="application/json").json()
+        self.assertIn("River Author", detail["citationText"])
+        self.assertEqual(self.release.doi, doi)
+        with ZipFile(api.archivepath) as archive:
+            self.assertEqual(json.loads(archive.read("codemeta.json")), direct)
+            cff = yaml.safe_load(archive.read("CITATION.cff"))
+            self.assertEqual(cff["title"], "Corrected title")
+            self.assertEqual(cff["authors"][0]["family-names"], "Author")
+        self.assertEqual(before, payload_digests())
+        bagit.Bag(str(api.aip_dir)).validate()
+        archive_digest = hashlib.sha256(api.archivepath.read_bytes()).digest()
+        update_fs_release_metadata.call_local(self.release.pk)
+        self.assertEqual(hashlib.sha256(api.archivepath.read_bytes()).digest(), archive_digest)
+        api.archivepath.unlink()
+        api.build_archive()
+        self.assertEqual(hashlib.sha256(api.archivepath.read_bytes()).digest(), archive_digest)
+
+    def test_full_editor_submission_preserves_assigned_doi(self):
+        doi = f"{settings.DATACITE_PREFIX}/model.1"
+        self.release.doi = doi
+        self.release.os = OS.PLATFORM_INDEPENDENT
+        self.release.publish()
+        url = self.url + "?edit"
+        data = self.client.get(url, HTTP_ACCEPT="application/json").json()
+        data.update(doi="10.1234/incorrect", status="draft", peerReviewed=True, releaseNotes="Corrected notes")
+        response = self.client.put(url, data, format="json", HTTP_ACCEPT="application/json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.release.refresh_from_db()
+        self.assertTrue(self.release.is_published)
+        self.assertFalse(self.release.peer_reviewed)
+        self.assertEqual(self.release.doi, doi)
+        self.assertEqual(self.release.release_notes.raw, "Corrected notes")
+
+    def test_published_editor_cannot_replace_file_fields(self):
+        self.release.publish()
+        response = self.client.patch(
+            self.url + "?edit",
+            {
+                "documentation": SimpleUploadedFile("replacement.pdf", b"replacement"),
+                "submitted_package": SimpleUploadedFile("replacement.zip", b"replacement"),
+                "release_notes": "Corrected description",
+                "status": "draft",
+                "doi": "10.1234/incorrect",
+            },
+            format="multipart",
+            HTTP_ACCEPT="application/json",
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.release.refresh_from_db()
+        self.assertTrue(self.release.is_published)
+        self.assertIsNone(self.release.doi)
+        self.assertFalse(self.release.documentation)
+        self.assertFalse(self.release.submitted_package)
+        self.assertEqual(self.release.release_notes.raw, "Corrected description")
+
+
+class CodebaseSubmissionTests(TransactionTestCase):
+    def test_concurrent_submits_and_retries_create_one_entry(self):
+        user = UserFactory().create()
+        payload = {"title": "Shared title", "description": "Model", "tags": [], "submissionId": str(uuid4())}
+        url = reverse("library:codebase-list")
+        start = Barrier(2)
+
+        def submit():
+            try:
+                client = APIClient()
+                client.force_authenticate(user)
+                start.wait(timeout=10)
+                response = client.post(url, payload, format="json", HTTP_ACCEPT="application/json")
+                return response.status_code, response.json()["identifier"]
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = [pool.submit(submit) for _ in range(2)]
+            responses = [first.result(timeout=30), second.result(timeout=30)]
+        self.assertCountEqual([status for status, _ in responses], [200, 201])
+        self.assertEqual(responses[0][1], responses[1][1])
+        codebase = Codebase.objects.get(submitter=user)
+        self.assertEqual(codebase.releases.count(), 1)
+
+        client = APIClient()
+        client.force_authenticate(user)
+        response = client.post(
+            url, {**payload, "submissionId": str(uuid4())}, format="json", HTTP_ACCEPT="application/json"
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertNotEqual(response.json()["identifier"], codebase.identifier)

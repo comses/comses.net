@@ -1,5 +1,6 @@
 from huey.contrib.djhuey import db_task, on_commit_task
 from django.conf import settings
+from django.db import transaction
 
 from .models import (
     Codebase,
@@ -138,10 +139,11 @@ def push_all_releases_to_github(codebase_id: int, remote_id: int):
 
 
 @db_task(retries=1, retry_delay=30)
+@transaction.atomic
 def update_fs_release_metadata(release_id: int):
     logger.info("Starting metadata rebuild task release_id=%s", release_id)
     try:
-        release = CodebaseRelease.objects.get(id=release_id)
+        release = CodebaseRelease.objects.select_for_update().get(id=release_id)
     except CodebaseRelease.DoesNotExist:
         logger.warning("Skipping metadata rebuild for missing CodebaseRelease id=%s", release_id)
         return
@@ -172,7 +174,7 @@ def update_fs_release_metadata(release_id: int):
             codebase.id,
             release.version_number,
         )
-        update_local_repo_release_branch(release_id)
+        transaction.on_commit(lambda: update_local_repo_release_branch(release_id))
 
 
 @on_commit_task()

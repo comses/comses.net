@@ -117,6 +117,7 @@ type CodebaseEditFields = yup.InferType<typeof schema>;
 const { data, serverErrors, create, retrieve, update, isLoading, detailUrl } = useCodebaseAPI();
 const { editUrl } = useReleaseEditorAPI();
 const goToGithubConfig = ref(false);
+const submissionId = props.identifier ? undefined : crypto.randomUUID();
 
 const showGitHubImportFirst = new URLSearchParams(window.location.search).get("github") === "true";
 
@@ -180,7 +181,7 @@ async function createOrUpdate() {
     if (props.identifier) {
       await update(props.identifier, values, requestOptions);
     } else {
-      await create(values, requestOptions);
+      await create({ ...values, submissionId }, requestOptions);
     }
   } finally {
     goToGithubConfig.value = false;

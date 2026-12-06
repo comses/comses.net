@@ -1,10 +1,12 @@
 import hashlib
 import hmac
 import json
+import uuid
 from allauth.socialaccount.models import SocialAccount
 from django.forms import Form
 from django.conf import settings
 from django.contrib import messages
+from django.contrib.auth import get_user_model
 from django.contrib.auth.mixins import PermissionRequiredMixin, LoginRequiredMixin
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
@@ -105,6 +107,7 @@ from .permissions import (
 )
 from .serializers import (
     CodebaseGitRemoteSerializer,
+    CodebaseCreateSerializer,
     CodebaseSerializer,
     CodebaseReleaseSerializer,
     CodebaseReleaseWithGitRefSyncStateSerializer,
@@ -563,17 +566,43 @@ class CodebaseViewSet(SpamCatcherViewSetMixin, HtmlActionRendererMixin, CommonVi
         data = get_github_installation_status(request.user)
         return Response(data=data, status=status.HTTP_200_OK)
 
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
     def get_queryset(self):
         if self.action == "list":
             return self.queryset.public()
         # On detail pages we want to see unpublished releases and spam
-        return self.queryset.accessible(user=self.request.user)
+        queryset = self.queryset.accessible(user=self.request.user)
+        if self.action in ("update", "partial_update"):
+            queryset = queryset.select_for_update(of=("self",))
+        return queryset
 
-    def perform_create(self, serializer):
-        super().perform_create(serializer)
-        codebase = serializer.instance
-        initial_version = self.request.query_params.get("initial_version")
-        return codebase.get_or_create_draft(initial_version=initial_version, submitter=self.request.user)
+    def get_serializer_class(self):
+        if self.action == "create":
+            return CodebaseCreateSerializer
+        return super().get_serializer_class()
+
+    @transaction.atomic
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        submission_id = serializer.validated_data.pop("submission_id", None)
+        save_kwargs = {}
+        if submission_id is not None:
+            # Scope retries to the submitter and serialize the first insert with its initial draft.
+            codebase_uuid = uuid.uuid5(uuid.NAMESPACE_URL, f"comses:codebase:{request.user.pk}:{submission_id}")
+            get_user_model().objects.select_for_update().get(pk=request.user.pk)
+            existing = Codebase.objects.filter(uuid=codebase_uuid, submitter=request.user).first()
+            if existing is not None:
+                return Response(self.get_serializer(existing).data)
+            save_kwargs["uuid"] = codebase_uuid
+
+        codebase = serializer.save(**save_kwargs)
+        codebase.get_or_create_draft(initial_version=request.query_params.get("initial_version"), submitter=request.user)
+        self.handle_spam_detection(serializer)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=self.get_success_headers(serializer.data))
 
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -1223,10 +1252,22 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
         data = add_user_retrieve_perms(instance, serializer.data, request.user)
         return Response(data)
 
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
+    def get_object(self):
+        if self.action in ("update", "partial_update", "contributors", "publish"):
+            # Parent updates also rebuild release metadata. Always lock parent before release.
+            get_object_or_404(Codebase.objects.select_for_update(), identifier=self.kwargs["identifier"])
+        return super().get_object()
+
     def get_queryset(self):
         resolved = resolve(self.request.path)
         identifier = resolved.kwargs["identifier"]
         queryset = self.queryset.filter(codebase__identifier=identifier)
+        if self.action in ("update", "partial_update", "contributors", "publish"):
+            queryset = queryset.select_for_update(of=("self",))
         if self.action == "list":
             return queryset.public()
         else:
@@ -1461,6 +1502,8 @@ class BaseCodebaseReleaseFilesViewSet(viewsets.GenericViewSet):
         resolved = resolve(self.request.path)
         identifier = resolved.kwargs["identifier"]
         queryset = self.queryset.filter(codebase__identifier=identifier)
+        if self.request.method not in permissions.SAFE_METHODS:
+            queryset = queryset.select_for_update(of=("self",))
         return queryset.accessible(user=self.request.user)
 
     def get_list_url(self, api):
@@ -1514,6 +1557,7 @@ class CodebaseReleaseFilesSipViewSet(BaseCodebaseReleaseFilesViewSet):
         return api.get_sip_list_url
 
     @action(detail=False, methods=["post"])
+    @transaction.atomic
     def update_category(self, request, **kwargs):
         """update a file's category, currently only for imported releases
 
@@ -1549,6 +1593,7 @@ class CodebaseReleaseFilesOriginalsViewSet(BaseCodebaseReleaseFilesViewSet):
     def get_list_url(self, api):
         return api.get_originals_list_url
 
+    @transaction.atomic
     def create(self, request, *args, **kwargs):
         codebase_release = self.get_object()
         fs_api = codebase_release.get_fs_api()
@@ -1561,6 +1606,7 @@ class CodebaseReleaseFilesOriginalsViewSet(BaseCodebaseReleaseFilesViewSet):
         status_code = status.HTTP_400_BAD_REQUEST if level > MessageLevels.info else status.HTTP_202_ACCEPTED
         return Response(status=status_code, data=logs)
 
+    @transaction.atomic
     def destroy(self, request, *args, **kwargs):
         relpath = kwargs["relpath"]
         codebase_release = self.get_object()
@@ -1572,6 +1618,7 @@ class CodebaseReleaseFilesOriginalsViewSet(BaseCodebaseReleaseFilesViewSet):
         return Response(status=status_code, data=logs)
 
     @action(detail=False, methods=["DELETE"])
+    @transaction.atomic
     def clear_category(self, request, **kwargs):
         codebase_release = self.get_object()
         fs_api = codebase_release.get_fs_api()
