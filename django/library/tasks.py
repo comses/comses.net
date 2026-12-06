@@ -1,7 +1,11 @@
-from huey.contrib.djhuey import db_task, on_commit_task
-from django.conf import settings
-from django.db import transaction
+import logging
+from http import HTTPStatus
 
+from django.db import transaction
+from huey.contrib.djhuey import db_task, on_commit_task
+
+from .fs import CodebaseGitRepositoryApi
+from .github_integration import GitHubApi
 from .models import (
     Codebase,
     CodebaseGitRemote,
@@ -9,10 +13,6 @@ from .models import (
     GitRefSyncState,
     ImportedReleaseSyncState,
 )
-from .github_integration import GitHubApi
-from .fs import CodebaseGitRepositoryApi
-
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -191,7 +191,7 @@ def sync_release_submitter_to_discourse(release_id: int):
     sync_discourse_user(release.submitter)
 
 
-@on_commit_task()
+@on_commit_task(retries=2, retry_delay=300)
 def schedule_mint_public_doi(release_id: int, dry_run: bool = False):
     """
     Mint a DOI for the given release.
@@ -204,8 +204,10 @@ def schedule_mint_public_doi(release_id: int, dry_run: bool = False):
     Returns:
         A tuple of DataCiteRegistrationLog or None and a boolean indicating whether the operation was successful
     """
-    from .models import CodebaseRelease
     from .doi import DataCiteApi
 
     release = CodebaseRelease.objects.get(id=release_id)
-    return DataCiteApi(dry_run=dry_run).mint_public_doi(release)
+    log, ok = DataCiteApi(dry_run=dry_run).mint_public_doi(release)
+    if not ok and (log.http_status == HTTPStatus.PROCESSING or log.http_status >= 500):
+        raise RuntimeError(f"Release {release_id} DOI registration pending or unavailable: {log.message}")
+    return log, ok
