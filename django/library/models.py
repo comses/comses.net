@@ -971,14 +971,14 @@ class ImportedReleaseSyncState(BaseReleaseSyncState):
         return true when a re-import should be allowed:
         - job has completed (SUCCESS) or failed (ERROR)
         - and either no CodebaseRelease exists yet for this sync state
-        - or the existing CodebaseRelease is not live (i.e., not published)
+        - or the existing CodebaseRelease allows edits to its original files
         """
         if self.status not in [self.Status.SUCCESS, self.Status.ERROR]:
             return False
         release = CodebaseRelease.objects.filter(imported_release_sync_state=self).first()
         if not release:
             return True
-        return not release.live
+        return release.can_edit_originals
 
 
 @add_to_comses_permission_whitelist

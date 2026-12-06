@@ -1,20 +1,33 @@
-from unittest.mock import patch, MagicMock
-from django.test import TestCase
-from github.GithubException import UnknownObjectException
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from threading import Event
+from unittest.mock import MagicMock, patch
+from zipfile import ZipFile
 
 from core.tests.base import UserFactory
+from django.conf import settings
+from django.db import connection, connections
+from django.test import TestCase, TransactionTestCase
+from github.GithubException import UnknownObjectException
+from rest_framework.test import APIClient
+
 from library.github_integration import (
     GitHubApi,
-    GitHubRepoValidator,
     GitHubReleaseImporter,
+    GitHubRepoValidator,
     _serialize_github_release_listing_item,
     extract_semver,
 )
 from library.models import (
     CodebaseGitRemote,
-    GithubIntegrationAppInstallation,
     CodebaseRelease,
+    GithubIntegrationAppInstallation,
     ImportedReleaseSyncState,
+    License,
+    ProgrammingLanguage,
+    ReleaseLanguage,
 )
 from library.tests.base import CodebaseFactory
 
@@ -71,7 +84,7 @@ class GitHubRepoValidatorTests(TestCase):
                     validator.validate_format()
 
 
-class GitHubReleaseImporterTests(TestCase):
+class GitHubReleaseImporterTests(TransactionTestCase):
     def setUp(self):
         # set up a user, codebase, and remote for importing releases
         self.user = UserFactory().create()
@@ -92,6 +105,16 @@ class GitHubReleaseImporterTests(TestCase):
         self.payload = SAMPLE_PAYLOAD.copy()
         # create sync state from payload
         self.sync_state = ImportedReleaseSyncState.for_github_release(self.remote, self.payload["release"])
+
+    @staticmethod
+    def mock_archive(download, contents=b"original"):
+        stream = BytesIO()
+        with ZipFile(stream, "w") as archive:
+            archive.writestr("project/model.py", contents)
+            archive.writestr("project/guide.md", contents)
+        response = download.return_value.__enter__.return_value
+        response.headers = {}
+        response.iter_content.return_value = [stream.getvalue()]
 
     def create_importer(self, github_release_id="12345"):
         return GitHubReleaseImporter(self.remote, github_release_id)
@@ -123,18 +146,16 @@ class GitHubReleaseImporterTests(TestCase):
         self.assertEqual(importer.extract_semver("v1.2.3"), "1.2.3")
 
     @patch("library.github_integration.GitHubApi.get_repo_raw_for_remote")
-    @patch("library.models.CodebaseRelease.get_fs_api")
+    @patch("library.fs.requests.get")
     @patch("library.github_integration.GitHubApi.get_user_installation_access_token")
-    def test_import_new_release(self, mock_get_token, mock_get_fs_api, mock_get_repo):
-        # mock token and fs_api calls
+    def test_import_new_release(self, mock_get_token, mock_download, mock_get_repo):
+        # mock GitHub responses
         mock_get_token.return_value = "fake-token"
         mock_get_repo.return_value = {
             "name": "test-repo",
             "full_name": "testuser/test-repo",
         }
-        mock_fs_api = MagicMock()
-        mock_fs_api.import_release_package.return_value = ({}, {})  # codemeta, cff
-        mock_get_fs_api.return_value = mock_fs_api
+        self.mock_archive(mock_download)
 
         # import a new release
         importer = self.create_importer("12345")
@@ -146,22 +167,99 @@ class GitHubReleaseImporterTests(TestCase):
         release = CodebaseRelease.objects.get(version_number="1.0.0")
         self.assertEqual(release.imported_release_sync_state.github_release_id, "12345")
         self.assertEqual(release.submitter, self.codebase.submitter)
-        mock_fs_api.import_release_package.assert_called_once()
+        mock_download.assert_called_once()
+
+    @patch("library.github_integration.GitHubApi.get_user_installation_access_token", return_value="token")
+    @patch("library.fs.requests.get")
+    @patch("library.github_integration.GitHubApi.get_repo_raw_for_remote")
+    @patch("library.github_integration.GitHubApi.get_release_raw_for_remote")
+    def test_publication_during_reimport(self, get_release, get_repo, download, _get_token):
+        self.mock_archive(download)
+        get_repo.return_value = {}
+        self.assertTrue(self.create_importer().import_or_reimport())
+        release = self.codebase.releases.get()
+        release.license, _ = License.objects.get_or_create(name="MIT")
+        release.os = "linux"
+        release.doi = f"{settings.DATACITE_PREFIX}/race"
+        language, _ = ProgrammingLanguage.objects.get_or_create(name="Python")
+        ReleaseLanguage.objects.create(release=release, programming_language=language)
+        release.save()
+        fs_api = release.get_fs_api()
+        original_zip = (fs_api.originals_dir / "release.zip").read_bytes()
+        old_url = self.sync_state.download_url
+        get_release.return_value = {**self.payload["release"], "zipball_url": old_url + "-new"}
+        self.mock_archive(download, b"replacement")
+        staged, resume = Event(), Event()
+
+        def pause_after_extraction(remote):
+            self.assertFalse(connection.in_atomic_block)
+            staged.set()
+            self.assertTrue(resume.wait(timeout=30))
+            return {}
+
+        def reimport():
+            try:
+                return self.create_importer().import_or_reimport()
+            finally:
+                connections.close_all()
+
+        get_repo.side_effect = pause_after_extraction
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(reimport)
+            try:
+                self.assertTrue(staged.wait(timeout=15))
+                self.assertEqual((fs_api.sip_contents_dir / "model.py").read_bytes(), b"original")
+                self.assertEqual((fs_api.originals_dir / "release.zip").read_bytes(), original_zip)
+                editor = APIClient()
+                editor.force_authenticate(self.user)
+                response = editor.post(
+                    release.get_absolute_url() + "publish/",
+                    {"version_number": "1.0.1"},
+                    format="json",
+                    HTTP_ACCEPT="application/json",
+                )
+                self.assertEqual(response.status_code, 200, response.data)
+                release.refresh_from_db()
+                published = (release.first_published_at, release.last_published_on, release.codemeta_snapshot)
+                digest = sha256(fs_api.archivepath.read_bytes()).digest()
+            finally:
+                resume.set()
+            self.assertFalse(worker.result(timeout=15))
+
+        release.refresh_from_db()
+        self.assertTrue(release.is_published)
+        self.assertEqual(release.version_number, "1.0.1")
+        self.assertEqual(release.doi, f"{settings.DATACITE_PREFIX}/race")
+        self.assertEqual((release.first_published_at, release.last_published_on, release.codemeta_snapshot), published)
+        self.codebase.refresh_from_db()
+        self.assertEqual(self.codebase.latest_version_id, release.pk)
+        response = APIClient().get(release.get_absolute_url(), HTTP_ACCEPT="application/ld+json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), published[2])
+        self.assertEqual(sha256(fs_api.archivepath.read_bytes()).digest(), digest)
+        with ZipFile(fs_api.archivepath) as archive:
+            for name in ("model.py", "guide.md"):
+                self.assertEqual(sha256(archive.read(name)).digest(), sha256(b"original").digest())
+                self.assertEqual((fs_api.sip_contents_dir / name).read_bytes(), b"original")
+        self.assertEqual((fs_api.originals_dir / "release.zip").read_bytes(), original_zip)
+        self.sync_state.refresh_from_db()
+        self.assertEqual(self.sync_state.download_url, old_url)
+        self.assertEqual(self.sync_state.status, ImportedReleaseSyncState.Status.ERROR)
+        self.assertIn("no longer editable", self.sync_state.error_message)
+        self.assertIn("codemeta.json", self.sync_state.category_manifest)
 
     @patch("library.github_integration.GitHubApi.get_release_raw_for_remote")
     @patch("library.github_integration.GitHubApi.get_repo_raw_for_remote")
-    @patch("library.models.CodebaseRelease.get_fs_api")
+    @patch("library.fs.requests.get")
     @patch("library.github_integration.GitHubApi.get_user_installation_access_token")
-    def test_reimport_release(self, mock_get_token, mock_get_fs_api, mock_get_repo, mock_get_release):
-        # mock token and fs_api calls
+    def test_reimport_release(self, mock_get_token, mock_download, mock_get_repo, mock_get_release):
+        # mock GitHub responses
         mock_get_token.return_value = "fake-token"
         mock_get_repo.return_value = {
             "name": "test-repo",
             "full_name": "testuser/test-repo",
         }
-        mock_fs_api = MagicMock()
-        mock_fs_api.import_release_package.return_value = ({}, {})  # codemeta, cff
-        mock_get_fs_api.return_value = mock_fs_api
+        self.mock_archive(mock_download)
 
         # first, import a new release
         importer = self.create_importer("12345")
@@ -183,41 +281,75 @@ class GitHubReleaseImporterTests(TestCase):
         # mock get_release_raw_for_remote to return the updated payload
         mock_get_release.return_value = reimport_payload["release"]
 
+        self.mock_archive(mock_download, b"updated")
         importer2 = self.create_importer("12345")
         success = importer2.import_or_reimport()
 
         # assert that the re-import was successful and the release was updated
         self.assertTrue(success)
-        self.assertEqual(mock_fs_api.import_release_package.call_count, 2)
+        self.assertEqual(mock_download.call_count, 2)
 
         release.refresh_from_db()
         self.assertEqual(release.imported_release_sync_state.download_url, new_url)
+        api = release.get_fs_api()
+        self.assertEqual((api.sip_contents_dir / "model.py").read_bytes(), b"updated")
+        with ZipFile(api.originals_dir / "release.zip") as archive:
+            self.assertEqual(archive.read("project/model.py"), b"updated")
         # release version number should NOT have changed
         self.assertEqual(release.version_number, "1.0.0")
 
+    @patch("library.github_integration.GitHubApi.get_user_installation_access_token", return_value="token")
+    @patch("library.fs.requests.get")
+    @patch("library.github_integration.GitHubApi.get_repo_raw_for_remote", return_value={})
+    @patch("library.github_integration.GitHubApi.get_release_raw_for_remote")
+    def test_failed_file_install_restores_previous_import(self, get_release, _get_repo, download, _get_token):
+        self.mock_archive(download)
+        self.assertTrue(self.create_importer().import_or_reimport())
+        release = self.codebase.releases.get()
+        api = release.get_fs_api()
+        original_zip = (api.originals_dir / "release.zip").read_bytes()
+        self.mock_archive(download, b"replacement")
+        get_release.return_value = {
+            **self.payload["release"],
+            "zipball_url": self.sync_state.download_url + "-new",
+            "body": "new release notes",
+        }
+        rename = Path.rename
+
+        def fail_install(source, dest):
+            if source.name == "data" and dest == api.sip_contents_dir:
+                raise OSError("cannot install staged files")
+            return rename(source, dest)
+
+        with patch.object(Path, "rename", fail_install):
+            self.assertFalse(self.create_importer().import_or_reimport())
+        release.refresh_from_db()
+        self.assertEqual(release.release_notes.raw, self.payload["release"]["body"])
+        self.assertEqual(release.imported_release_sync_state.download_url, self.sync_state.download_url)
+        self.assertEqual((api.originals_dir / "release.zip").read_bytes(), original_zip)
+        self.assertEqual((api.sip_contents_dir / "model.py").read_bytes(), b"original")
+
     @patch("library.github_integration.GitHubApi.get_release_raw_for_remote")
     @patch("library.github_integration.GitHubApi.get_repo_raw_for_remote")
-    @patch("library.models.CodebaseRelease.get_fs_api")
+    @patch("library.fs.requests.get")
     @patch("library.github_integration.GitHubApi.get_user_installation_access_token")
     def test_reimport_skips_when_download_url_unchanged(
-        self, mock_get_token, mock_get_fs_api, mock_get_repo, mock_get_release
+        self, mock_get_token, mock_download, mock_get_repo, mock_get_release
     ):
         # when the zipball URL has not changed, reimport_release should detect no
-        # changes and return without calling import_release_package
+        # changes and return without downloading another archive
         mock_get_token.return_value = "fake-token"
         mock_get_repo.return_value = {
             "name": "test-repo",
             "full_name": "testuser/test-repo",
         }
-        mock_fs_api = MagicMock()
-        mock_fs_api.import_release_package.return_value = ({}, {})
-        mock_get_fs_api.return_value = mock_fs_api
+        self.mock_archive(mock_download)
 
         # perform an initial import so a linked release exists
         importer = self.create_importer("12345")
         first_success = importer.import_or_reimport()
         self.assertTrue(first_success)
-        self.assertEqual(mock_fs_api.import_release_package.call_count, 1)
+        self.assertEqual(mock_download.call_count, 1)
 
         # mock get_release to return the same zipball_url as the cached sync state
         original_url = self.sync_state.download_url
@@ -232,23 +364,21 @@ class GitHubReleaseImporterTests(TestCase):
         importer2 = self.create_importer("12345")
         success = importer2.import_or_reimport()
 
-        # import_release_package must NOT be called a second time
+        # An unchanged release needs only the original download
         self.assertTrue(success)
-        self.assertEqual(mock_fs_api.import_release_package.call_count, 1)
+        self.assertEqual(mock_download.call_count, 1)
 
     @patch("library.github_integration.GitHubApi.get_repo_raw_for_remote")
-    @patch("library.models.CodebaseRelease.get_fs_api")
+    @patch("library.fs.requests.get")
     @patch("library.github_integration.GitHubApi.get_user_installation_access_token")
-    def test_import_new_release_version_collision(self, mock_get_token, mock_get_fs_api, mock_get_repo):
+    def test_import_new_release_version_collision(self, mock_get_token, mock_download, mock_get_repo):
         # even with valid metadata/api mocks, import should fail when version already exists
         mock_get_token.return_value = "fake-token"
         mock_get_repo.return_value = {
             "name": "test-repo",
             "full_name": "testuser/test-repo",
         }
-        mock_fs_api = MagicMock()
-        mock_fs_api.import_release_package.return_value = ({}, {})
-        mock_get_fs_api.return_value = mock_fs_api
+        self.mock_archive(mock_download)
 
         existing_release = self.codebase.create_release()
         existing_release.version_number = "1.0.0"
@@ -262,7 +392,7 @@ class GitHubReleaseImporterTests(TestCase):
             CodebaseRelease.objects.filter(codebase=self.codebase, version_number="1.0.0").count(),
             1,
         )
-        mock_fs_api.import_release_package.assert_not_called()
+        mock_download.assert_not_called()
 
 
 class ExtractSemverTests(TestCase):

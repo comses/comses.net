@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from abc import ABC, abstractmethod
 import json
 import requests
@@ -932,9 +933,7 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
     """
     File system API for managing an imported (i.e. from a GitHub release) codebase release.
 
-    NOTE: This is not currently protected against concurrent file access but only the submitter can edit files
-    associated with a codebase release at the moment. Will need to implement file locks if/when this assumption fails to
-    hold
+    The importer stages downloads privately and installs them under the publication locks.
     """
 
     def __init__(
@@ -1009,18 +1008,16 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
             self.manifest.add_file(name, FileCategories.metadata)
         return created
 
-    def download_archive(self, download_url: str, installation_token: str) -> Path:
+    @staticmethod
+    def download_archive(download_url: str, installation_token: str, destination: Path) -> Path:
         """Stage a bounded ZIP download, then atomically replace the local archive."""
-        originals_storage = self.get_originals_storage()
-        originals_dir = Path(originals_storage.location)
-        originals_dir.mkdir(parents=True, exist_ok=True)
         # Remote headers and Git tags are metadata, never local filesystem paths.
-        file_path = originals_dir / "release.zip"
+        file_path = destination / "release.zip"
         budget = fs.ArchiveBudget()
         headers = {
             "Authorization": f"Bearer {installation_token}",
         }
-        with TemporaryDirectory(dir=originals_dir) as staging:
+        with TemporaryDirectory(dir=destination) as staging:
             staged_path = Path(staging) / "release.zip"
             with requests.get(download_url, headers=headers, stream=True, timeout=(10, 15)) as response:
                 response.raise_for_status()
@@ -1028,13 +1025,13 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
                 if content_length is not None and int(content_length) > budget.input_limit:
                     raise fs.ArchiveLimitError(f"Archive download exceeds {budget.input_limit} bytes")
                 downloaded = 0
-                with staged_path.open("wb") as destination:
+                with staged_path.open("wb") as output:
                     for chunk in response.iter_content(chunk_size=64 * 1024):
                         budget.check_time()
                         downloaded += len(chunk)
                         if downloaded > budget.input_limit:
                             raise fs.ArchiveLimitError(f"Archive download exceeds {budget.input_limit} bytes")
-                        destination.write(chunk)
+                        output.write(chunk)
                 budget.check_time()
             if not zipfile.is_zipfile(staged_path):
                 raise ValueError("Downloaded archive must be a ZIP file")
@@ -1043,36 +1040,35 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
         logger.info(f"downloaded imported release archive to {file_path}")
         return file_path
 
-    def extract_to_sip(self, archive_path: Path):
-        """Extract the downloaded release package archive into the SIP storage"""
-        sip_storage = self.get_sip_storage()
-        if not zipfile.is_zipfile(str(archive_path)):
-            raise ValueError("Archive file must be a zip archive")
-        # Keep the existing SIP intact if validation, decompression or CRC checks fail.
-        with TemporaryDirectory() as staging:
-            extract_zip_without_top_dir(archive_path, Path(staging))
-            sip_storage.clear()
-            shutil.copytree(staging, sip_storage.location, dirs_exist_ok=True)
-        logger.info(f"extracted imported release archive to {sip_storage.location}")
+    @contextmanager
+    def stage_release_package(self, download_url, installation_token):
+        """Download, validate and read metadata without touching the active submission."""
+        self.rootdir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=self.rootdir) as tmp:
+            staging = Path(tmp)
+            archive = self.download_archive(download_url, installation_token, destination=staging)
+            contents = staging / "data"
+            contents.mkdir()
+            extract_zip_without_top_dir(archive, contents)
+            paths = [path.relative_to(contents) for path in contents.rglob("*") if path.is_file()]
+            yield staging, paths, self._extract_metadata_files(contents, paths)
 
-    def import_release_package(self, installation_token: str, download_url: str | None = None) -> tuple[dict, dict]:
-        """import a release archive from a remote URL (imported_release_sync_state.download_url by default)
-        by downloading into the originals storage and extracting into the SIP storage.
+    def install_staged_package(self, staging, rollback):
+        """Swap paths on the release filesystem while the caller holds the release lock."""
+        self.originals_dir.mkdir(parents=True, exist_ok=True)
+        for incoming, dest in (
+            (staging / "release.zip", self.originals_dir / "release.zip"),
+            (staging / "data", self.sip_contents_dir),
+        ):
+            if dest.exists():
+                backup = staging / ("previous-" + dest.name)
+                dest.rename(backup)
+                rollback.callback(backup.rename, dest)
+            incoming.rename(dest)
+            rollback.callback(dest.rename, incoming)
 
-        returns a tuple of dicts representing extracted metadata from known metadata files found in the archive,
-        currently: (codemeta.json, CITATION.cff)
-
-        NOTE: currently only supports zip archives
-        """
-        if download_url is None:
-            download_url = self.imported_release_sync_state.download_url
-        archive_path = self.download_archive(download_url, installation_token)
-        self.extract_to_sip(archive_path)
-        sip_contents = list(self.get_sip_storage().list())
-        self.manifest.build(sip_contents)
-        return self._extract_metadata_files(sip_contents)
-
-    def _extract_metadata_files(self, sip_contents) -> tuple[dict, dict]:
+    @staticmethod
+    def _extract_metadata_files(contents, sip_contents) -> tuple[dict, dict]:
         """searches the extracted archive for known metadata files and returns their contents
 
         returns a tuple of dicts, currently: (codemeta.json, CITATION.cff)
@@ -1099,7 +1095,7 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
 
         if codemeta_path:
             try:
-                with self.get_sip_storage().open(str(codemeta_path), mode="r") as f:
+                with (contents / codemeta_path).open() as f:
                     file_content = f.read()
                 parsed = json.loads(file_content)
                 codemeta = parsed if isinstance(parsed, dict) else None
@@ -1108,7 +1104,7 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
 
         if cff_path:
             try:
-                with self.get_sip_storage().open(str(cff_path), mode="r") as f:
+                with (contents / cff_path).open() as f:
                     file_content = f.read()
                 parsed = yaml.safe_load(file_content)
                 cff = parsed if isinstance(parsed, dict) else None

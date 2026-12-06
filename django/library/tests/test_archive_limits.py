@@ -96,10 +96,11 @@ class ArchiveExtractionLimitTests(SimpleTestCase):
 
     def test_imported_zip_limit_preserves_sip(self):
         archive = self.create_archive("zip", [("project/safe", b"abc")])
-        api = Mock()
+        api = Mock(rootdir=self.root)
+        api.download_archive.return_value = archive
         with override_settings(ARCHIVE_MAX_FILE_BYTES=2), self.assertRaises(fs.ArchiveLimitError):
-            ImportedCodebaseReleaseFsApi.extract_to_sip(api, archive)
-        api.get_sip_storage.return_value.clear.assert_not_called()
+            with ImportedCodebaseReleaseFsApi.stage_release_package(api, "url", "token"):
+                self.fail("oversized archive reached the installation step")
 
     def test_empty_archive_cannot_bypass_deadline(self):
         for kind in ("zip", "tar"):
@@ -136,9 +137,6 @@ class ArchiveDownloadTests(SimpleTestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.api = Mock()
-        self.api.get_originals_storage.return_value.location = str(self.root)
-        self.api.imported_release_sync_state.tag_name = "../../unsafe-tag"
         self.existing = self.root / "release.zip"
         self.existing.write_bytes(b"previous archive")
         buffer = io.BytesIO()
@@ -153,7 +151,7 @@ class ArchiveDownloadTests(SimpleTestCase):
         self.get.return_value.__enter__.return_value = self.response
 
     def download(self):
-        return ImportedCodebaseReleaseFsApi.download_archive(self.api, "https://example.invalid/archive", "token")
+        return ImportedCodebaseReleaseFsApi.download_archive("https://example.invalid/archive", "token", self.root)
 
     def assert_preserved(self):
         self.assertEqual(self.existing.read_bytes(), b"previous archive")
