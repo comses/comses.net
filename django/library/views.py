@@ -258,7 +258,9 @@ def peer_review_dashboard_data(request):
     matching = search_reviews(role_reviews(request.user, role), role, form.cleaned_data["query"])
     queue = form.cleaned_data["queue"]
     reviews = matching.in_queue(queue)
-    ordering = ("-needs_action",) if queue == "open" else ()
+    # reviews waiting on the user come first, and editors see the most pressing kind of work first
+    waiting_first = ("editor_priority",) if role == "editor" else ("-needs_action",)
+    ordering = waiting_first if queue in ("open", "attention") else ()
     reviews = reviews.order_by(*ordering, form.cleaned_data["order_by"], "pk")
     page = Paginator(reviews, 15).get_page(request.query_params.get("page"))
     return Response(

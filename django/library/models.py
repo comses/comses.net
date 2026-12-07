@@ -2651,13 +2651,20 @@ class PeerReviewQuerySet(models.QuerySet):
         )
         awaiting_reviewers = Q(status=ReviewStatus.AWAITING_REVIEWER_FEEDBACK)
         no_reviewers = Q(accepted_count=0, pending_count=0)
+        nothing_to_do = 3
         return queryset.annotate(
+            # what an editor should pick up first: decisions, then finding reviewers, then chasing late feedback
+            editor_priority=models.Case(
+                models.When(closed=True, then=nothing_to_do),
+                models.When(status=ReviewStatus.AWAITING_EDITOR_FEEDBACK, then=0),
+                models.When(awaiting_reviewers & no_reviewers, then=1),
+                models.When(awaiting_reviewers & Q(overdue_feedback_count__gt=0), then=2),
+                default=nothing_to_do,
+                output_field=models.IntegerField(),
+            )
+        ).annotate(
             needs_editor=models.ExpressionWrapper(
-                Q(closed=False)
-                & (
-                    Q(status=ReviewStatus.AWAITING_EDITOR_FEEDBACK)
-                    | (awaiting_reviewers & (no_reviewers | Q(overdue_feedback_count__gt=0)))
-                ),
+                Q(editor_priority__lt=nothing_to_do),
                 output_field=models.BooleanField(),
             )
         )
