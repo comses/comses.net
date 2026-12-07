@@ -53,30 +53,28 @@
         >
           Save draft
         </button>
-        <template v-if="decisionFeedback.reviewerSubmitted">
-          <ConfirmButton
-            class="ms-auto"
-            variant="btn-warning"
-            confirm-variant="btn-warning"
-            confirm-label="Yes, request revisions"
-            :title="
-              letterReady ? 'Emails the author your message' : 'Write a message to the author first'
-            "
-            :disabled="pending || !letterReady"
-            @confirm="submit('revisions')"
-          >
-            Request revisions
-          </ConfirmButton>
-          <ConfirmButton
-            variant="btn-primary"
-            confirm-label="Yes, certify"
-            title="Sends the author a certification notice, without your message"
-            :disabled="pending"
-            @confirm="submit('certify')"
-          >
-            Certify
-          </ConfirmButton>
-        </template>
+        <ConfirmButton
+          class="ms-auto"
+          variant="btn-warning"
+          confirm-variant="btn-warning"
+          confirm-label="Yes, request revisions"
+          :title="
+            letterReady ? 'Emails the author your message' : 'Write a message to the author first'
+          "
+          :disabled="pending || !letterReady"
+          @confirm="submit('revisions')"
+        >
+          Request revisions
+        </ConfirmButton>
+        <ConfirmButton
+          variant="btn-primary"
+          confirm-label="Yes, certify"
+          title="Sends the author a certification notice, without your message"
+          :disabled="pending"
+          @confirm="submit('certify')"
+        >
+          Certify
+        </ConfirmButton>
       </div>
     </div>
   </section>
@@ -110,18 +108,15 @@ const savedNotes = ref({ author: "", private: "" });
 const responseFeedbackId = ref<number | null>(null);
 
 const currentFeedback = computed(() => props.workspace.feedback.filter(item => item.isCurrent));
-// prefer submitted feedback, then feedback that already holds a draft
+// the decision is saved on submitted feedback, preferring one that already holds a draft
 const decisionFeedback = computed(() => {
-  const current = currentFeedback.value;
-  const hasSubmitted = current.some(item => item.reviewerSubmitted);
-  const selected = current.find(item => item.id === responseFeedbackId.value);
-  if (selected && (selected.reviewerSubmitted || !hasSubmitted)) return selected;
-  return [...current].sort(
+  const submitted = currentFeedback.value.filter(item => item.reviewerSubmitted);
+  const selected = submitted.find(item => item.id === responseFeedbackId.value);
+  if (selected) return selected;
+  return [...submitted].sort(
     (a, b) =>
-      Number(b.reviewerSubmitted) - Number(a.reviewerSubmitted) ||
       Number(Boolean(b.notesToAuthorRaw || b.privateEditorNotesRaw)) -
-        Number(Boolean(a.notesToAuthorRaw || a.privateEditorNotesRaw)) ||
-      b.id - a.id
+        Number(Boolean(a.notesToAuthorRaw || a.privateEditorNotesRaw)) || b.id - a.id
   )[0];
 });
 const editable = computed(
