@@ -2657,7 +2657,6 @@ class PeerReviewQuerySet(models.QuerySet):
                 & (
                     Q(status=ReviewStatus.AWAITING_EDITOR_FEEDBACK)
                     | (awaiting_reviewers & (no_reviewers | Q(overdue_feedback_count__gt=0)))
-                    | Q(revisions_overdue=True)
                 ),
                 output_field=models.BooleanField(),
             )
