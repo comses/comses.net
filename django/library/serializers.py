@@ -792,6 +792,7 @@ class PeerReviewFeedbackReviewerSerializer(serializers.ModelSerializer):
         model = PeerReviewerFeedback
         fields = (
             "id",
+            "date_created",
             "last_modified",
             "invitation",
             "recommendation",
@@ -820,11 +821,6 @@ class PeerReviewFeedbackEditorSerializer(PeerReviewFeedbackReviewerSerializer):
     class Meta(PeerReviewFeedbackReviewerSerializer.Meta):
         fields = (*PeerReviewFeedbackReviewerSerializer.Meta.fields, "notes_to_author_raw", "private_editor_notes_raw")
         read_only_fields = fields
-
-
-def short_date(value):
-    value = timezone.localtime(value)
-    return f"{value:%b} {value.day}"
 
 
 class PeerReviewSummarySerializer(serializers.Serializer):
@@ -890,9 +886,8 @@ class PeerReviewSummarySerializer(serializers.Serializer):
             return "invited", "Invited", False
         if invitation.accepted is False:
             return "declined", "Declined", False
-        due = invitation.feedback_due_date
-        if due:
-            return "feedback_due", f"Feedback due {short_date(due)}", invitation.is_feedback_overdue
+        if invitation.feedback_due_date:
+            return "feedback_due", "Awaiting your feedback", invitation.is_feedback_overdue
         if review.status == ReviewStatus.AWAITING_AUTHOR_CHANGES:
             return "with_author", "With author", False
         return "submitted", "Submitted", False

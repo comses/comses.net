@@ -12,9 +12,7 @@
       </p>
       <p v-else>
         Reviewing is a short checklist: does the model run, is it documented, and is its code clean?
-        Questions can go to
-        <a class="review-person" :href="invitation.editorUrl">{{ invitation.editorName }}</a
-        >.
+        We aim to turn reviews around within {{ invitation.feedbackDays }} days.
       </p>
       <details v-if="guidelines">
         <summary>Review criteria</summary>

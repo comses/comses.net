@@ -6,6 +6,7 @@ the editor's private notes. Authors see the milestones and the editor's letters,
 """
 
 from core.fields import render_sanitized_markdown, sanitize_html
+from django.conf import settings
 from django.db.models import Prefetch
 from django.template.loader import render_to_string
 from django.urls import reverse
@@ -288,14 +289,13 @@ def _actor(event, role, review):
 
 def _own_invitation(invitation, review):
     active = not (review.closed or review.is_complete)
-    due = invitation.feedback_due_date
     return {
         "accepted": invitation.accepted,
         "expires": invitation.expiration_date,
         "can_reply": active and invitation.accepted is not True and not invitation.is_expired,
-        "due": due,
+        "feedback_days": settings.PEER_REVIEW_FEEDBACK_DUE_DAYS,
         "overdue": invitation.is_feedback_overdue,
-        "draft": invitation.current_feedback.pk if due else None,
+        "draft": invitation.current_feedback.pk if invitation.feedback_due_date else None,
         "editor_name": invitation.editor.name,
         "editor_url": invitation.editor.profile_url,
         "editor_avatar": invitation.editor.avatar_url,

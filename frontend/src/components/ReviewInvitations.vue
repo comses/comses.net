@@ -104,12 +104,13 @@ function standing(inv: ReviewInvitation) {
       : { text: `Invited ${formatDate(inv.dateSent)}`, icon: "fa-envelope" };
   }
   if (inv.accepted === false) return { text: "Declined", icon: "fa-ban" };
-  if (inv.feedbackDueDate) {
-    return inv.isFeedbackOverdue
-      ? { text: `Feedback overdue since ${formatDate(inv.feedbackDueDate)}`, icon: "fa-clock" }
-      : { text: `Feedback due ${formatDate(inv.feedbackDueDate)}`, icon: "fa-hourglass-half" };
-  }
   const latest = props.feedback.find(item => item.invitation === inv.id && item.isCurrent);
+  if (inv.feedbackDueDate && latest) {
+    return {
+      text: `Awaiting feedback since ${formatDate(latest.dateCreated)}`,
+      icon: inv.isFeedbackOverdue ? "fa-clock" : "fa-hourglass-half",
+    };
+  }
   if (latest?.reviewerSubmitted) {
     const date = latest.submittedAt ?? latest.lastModified;
     return { text: `Submitted ${formatDate(date)}`, icon: "fa-check" };

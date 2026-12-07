@@ -4,8 +4,8 @@
       <h3 id="feedback-heading">
         <i class="fas fa-clipboard-check me-2" aria-hidden="true"></i>Your review
       </h3>
-      <small v-if="invitation.overdue && invitation.due" class="text-danger">
-        Overdue since {{ formatDate(invitation.due) }}
+      <small v-if="invitation.overdue" class="text-danger">
+        <i class="fas fa-clock me-1" aria-hidden="true"></i>{{ daysSince(feedback.dateCreated) }}
       </small>
     </header>
     <form class="p-3" @submit.prevent>
@@ -122,7 +122,7 @@ import {
   type ReviewWorkspaceResponse,
   type WorkspaceFeedback,
 } from "@/composables/api/reviewWorkspace";
-import { formatDate } from "@/util";
+import { daysSince } from "@/util";
 
 const props = defineProps<{
   reviewId: string;

@@ -97,6 +97,7 @@ export const criteria = [
 
 export interface WorkspaceFeedback {
   id: number;
+  dateCreated: string;
   lastModified: string;
   submittedAt: string | null;
   invitation: number;
@@ -122,7 +123,7 @@ export interface OwnInvitation {
   accepted: boolean | null;
   expires: string;
   canReply: boolean;
-  due: string | null;
+  feedbackDays: number;
   overdue: boolean;
   draft: number | null;
   editorName: string;

@@ -100,9 +100,9 @@
               <span
                 class="review-list-age"
                 :class="{ 'text-danger': review.overdue }"
-                :title="`${review.overdue ? 'Overdue. ' : ''}Last activity ${formatDate(review.lastActivity)}`"
+                :title="`Last activity ${formatDate(review.lastActivity)}`"
               >
-                <i v-if="review.overdue" class="fas fa-clock me-1" aria-label="Overdue"></i>
+                <i v-if="review.overdue" class="fas fa-clock me-1" aria-hidden="true"></i>
                 {{ daysSince(review.lastActivity) }}
               </span>
             </button>
