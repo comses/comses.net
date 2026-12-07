@@ -42,7 +42,7 @@ import { nextTick, ref } from "vue";
 
 defineOptions({ inheritAttrs: false });
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     confirmLabel: string;
     variant?: string;
@@ -50,6 +50,8 @@ withDefaults(
     confirmVariant?: string;
     small?: boolean;
     disabled?: boolean;
+    // return false to stop the first click from asking for confirmation
+    guard?: () => boolean;
   }>(),
   { variant: "btn-outline-gray", confirmVariant: "btn-primary" }
 );
@@ -60,6 +62,7 @@ const confirmButton = ref<HTMLButtonElement | null>(null);
 const triggerButton = ref<HTMLButtonElement | null>(null);
 
 async function arm() {
+  if (props.guard && !props.guard()) return;
   armed.value = true;
   await nextTick();
   confirmButton.value?.focus();

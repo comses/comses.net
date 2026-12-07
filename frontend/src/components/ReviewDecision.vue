@@ -17,12 +17,18 @@
       >
       <textarea
         id="review-letter"
+        ref="letterInput"
         v-model="notesToAuthor"
         :disabled="pending"
         class="form-control"
+        :class="{ 'is-invalid': letterNeeded }"
         rows="5"
         placeholder="Summarize the reviewers' findings and the changes needed"
       ></textarea>
+      <p v-if="letterNeeded" class="small text-danger mt-1 mb-0" role="alert">
+        Requesting revisions needs a message to the author of at least
+        {{ MIN_LETTER_LENGTH }} characters.
+      </p>
       <details class="mt-2" :open="!!savedNotes.private">
         <summary class="text-muted">
           <i class="fas fa-lock me-1" aria-hidden="true"></i>Private editor notes
@@ -58,10 +64,9 @@
           variant="btn-warning"
           confirm-variant="btn-warning"
           confirm-label="Yes, request revisions"
-          :title="
-            letterReady ? 'Emails the author your message' : 'Write a message to the author first'
-          "
-          :disabled="pending || !letterReady"
+          title="Emails the author your message"
+          :disabled="pending"
+          :guard="checkLetter"
           @confirm="submit('revisions')"
         >
           Request revisions
@@ -103,6 +108,9 @@ const pending = ref(false);
 const notice = ref<{ kind: "error" | "success"; text: string } | null>(null);
 const notesToAuthor = ref("");
 const letterReady = computed(() => notesToAuthor.value.trim().length >= MIN_LETTER_LENGTH);
+const letterInput = ref<HTMLTextAreaElement | null>(null);
+const triedWithoutLetter = ref(false);
+const letterNeeded = computed(() => triedWithoutLetter.value && !letterReady.value);
 const privateEditorNotes = ref("");
 const savedNotes = ref({ author: "", private: "" });
 const responseFeedbackId = ref<number | null>(null);
@@ -162,6 +170,13 @@ function resetNotes() {
   savedNotes.value = { author, private: privateNotes };
   notesToAuthor.value = author;
   privateEditorNotes.value = privateNotes;
+}
+
+// requesting revisions without a message points the editor at the message instead
+function checkLetter() {
+  triedWithoutLetter.value = !letterReady.value;
+  if (!letterReady.value) letterInput.value?.focus();
+  return letterReady.value;
 }
 
 async function submit(action: ReviewDecision["action"]) {
