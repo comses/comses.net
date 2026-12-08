@@ -1,22 +1,29 @@
 import logging
 
 from django import forms
+from django.core.exceptions import NON_FIELD_ERRORS
 from django.db import transaction
-from django.forms.utils import ErrorDict
 from django.utils.translation import gettext_lazy as _
 from rest_framework.exceptions import ValidationError
 
 from .models import (
     PeerReviewerFeedback,
     PeerReviewInvitation,
+    PeerReviewQuerySet,
     ReviewerRecommendation,
 )
+from .review_hub import ROLES
 
 logger = logging.getLogger(__name__)
 
+MIN_REVIEW_COMMENT_LENGTH = 10
 
-class PeerReviewClosedActionForm(forms.Form):
-    action = forms.ChoiceField(choices=[("close", "Close"), ("reopen", "Reopen")])
+
+class PeerReviewCloseForm(forms.Form):
+    reason = forms.CharField(
+        max_length=2000,
+        error_messages={"required": "Enter a reason for closing."},
+    )
 
 
 class PeerReviewInvitationForm(forms.ModelForm):
@@ -27,8 +34,18 @@ class PeerReviewInvitationForm(forms.ModelForm):
     def clean(self):
         data = super().clean()
         review = data.get("review")
+        reviewer = data.get("reviewer")
         if review and (review.closed or review.is_complete):
             raise forms.ValidationError("This peer review is closed or complete.")
+        if (
+            review
+            and reviewer
+            and (
+                reviewer.member_profile_id == review.submitter_id
+                or reviewer.member_profile.user_id == review.codebase_release.submitter_id
+            )
+        ):
+            raise forms.ValidationError("Authors can't review their own models.")
         return data
 
     @transaction.atomic
@@ -45,6 +62,11 @@ class PeerReviewInvitationForm(forms.ModelForm):
             "candidate_reviewer",
             "reviewer",
         ]
+        error_messages = {
+            NON_FIELD_ERRORS: {
+                "unique_together": "This reviewer has already been invited. Resend the invitation instead."
+            }
+        }
 
 
 class PeerReviewInvitationReplyForm(forms.ModelForm):
@@ -82,89 +104,72 @@ class PeerReviewInvitationReplyForm(forms.ModelForm):
         fields = ["accepted"]
 
 
-class CheckCharFieldLengthMixin:
-    def _check_char_field_has_content(self, field_name, min_length=10):
-        content = self.cleaned_data[field_name]
-        if len(content) < min_length:
-            raise forms.ValidationError(
-                "Field {} must have at least {} characters".format(
-                    PeerReviewerFeedback._meta.get_field(field_name).verbose_name,
-                    min_length,
-                )
-            )
-        return content
+def save_own_fields(form):
+    """Apply the form to the feedback as stored, read under the review lock, so an editor and a reviewer saving
+    the same feedback at once don't undo each other's changes"""
+    form.instance.refresh_from_db()
+    forms.models.construct_instance(form, form.instance, form._meta.fields)
+    form.instance.save()
+    return form.instance
 
 
-class PeerReviewerFeedbackReviewerForm(CheckCharFieldLengthMixin, forms.ModelForm):
-    def clean_recommendation(self):
-        recommendation = self.cleaned_data["recommendation"]
-        if not recommendation:
-            raise forms.ValidationError("Please select a valid recommendation (accept or revise).")
-        return recommendation
+class PeerReviewerFeedbackReviewerForm(forms.ModelForm):
+    """A reviewer's feedback, which can be saved as a draft in any state and is checked once submitted."""
 
-    def clean_narrative_documentation_comments(self):
-        # allow empty comments is narrative documentation is approved (checked)
-        if self.cleaned_data["has_narrative_documentation"]:
-            return self.cleaned_data["narrative_documentation_comments"]
-        return self._check_char_field_has_content(field_name="narrative_documentation_comments")
-
-    def clean_clean_code_comments(self):
-        if self.cleaned_data["has_clean_code"]:
-            return self.cleaned_data["clean_code_comments"]
-        return self._check_char_field_has_content(field_name="clean_code_comments")
-
-    def clean_runnable_comments(self):
-        if self.cleaned_data["is_runnable"]:
-            return self.cleaned_data["runnable_comments"]
-        return self._check_char_field_has_content(field_name="runnable_comments")
+    CRITERIA = (
+        (
+            "has_narrative_documentation",
+            "narrative_documentation_comments",
+            _("Recommended releases must have accompanying narrative documentation."),
+        ),
+        (
+            "has_clean_code",
+            "clean_code_comments",
+            _("Recommended releases should have clean code."),
+        ),
+        (
+            "is_runnable",
+            "runnable_comments",
+            _("Recommended releases must have runnable code."),
+        ),
+    )
 
     def clean(self):
         cleaned_data = super().clean()
-        reviewer_submitted = cleaned_data.get("reviewer_submitted")
-        if reviewer_submitted and cleaned_data.get("recommendation") == ReviewerRecommendation.ACCEPT.name:
-            has_narrative_documentation = cleaned_data["has_narrative_documentation"]
-            has_clean_code = cleaned_data["has_clean_code"]
-            is_runnable = cleaned_data["is_runnable"]
-
-            checklist_errors = []
-            if not has_narrative_documentation:
-                checklist_errors.append(_("Recommended releases must have accompanying narrative documentation."))
-            if not has_clean_code:
-                checklist_errors.append(_("Recommended releases should have clean code."))
-            if not is_runnable:
-                checklist_errors.append(_("Recommended releases must have runnable code."))
-
-            if checklist_errors:
-                raise forms.ValidationError([forms.ValidationError(e) for e in checklist_errors])
-
+        try:
+            self.validate_editable()
+        except ValidationError as exc:
+            raise forms.ValidationError(str(exc.detail[0])) from exc
+        if cleaned_data.get("reviewer_submitted"):
+            self.validate_submission(cleaned_data)
         return cleaned_data
 
-    def full_clean(self):
-        self._errors = ErrorDict()
-        if not self.is_bound:  # Stop further processing.
-            return
-        self.cleaned_data = {}
-        # If the form is permitted to be empty, and none of the form data has
-        # changed from the initial data, short circuit any validation.
-        if self.empty_permitted and not self.has_changed():
-            return
+    def validate_submission(self, cleaned_data):
+        recommendation = cleaned_data.get("recommendation")
+        if not recommendation:
+            self.add_error("recommendation", "Please select a valid recommendation (accept or revise).")
+        for criterion, comments, required_msg in self.CRITERIA:
+            met = cleaned_data.get(criterion)
+            if not met and len(cleaned_data.get(comments, "")) < MIN_REVIEW_COMMENT_LENGTH:
+                verbose_name = PeerReviewerFeedback._meta.get_field(comments).verbose_name
+                self.add_error(
+                    comments,
+                    f"Field {verbose_name} must have at least {MIN_REVIEW_COMMENT_LENGTH} characters",
+                )
+            if recommendation == ReviewerRecommendation.ACCEPT and not met:
+                self.add_error(None, required_msg)
 
-        self._clean_fields()
-        if not self.cleaned_data.get("reviewer_submitted", True):
-            self._errors = ErrorDict()
-        try:
-            self.instance.validate_editable()
-        except ValidationError as exc:
-            self.add_error(field=None, error=str(exc.detail[0]))
-        # FIXME: we should not rely on internal marked methods, need to clean this up
-        self._clean_form()
-        self._post_clean()
+    def validate_editable(self):
+        self.instance.validate_editable()
+        # check what is stored, not what was posted
+        if PeerReviewerFeedback.objects.filter(pk=self.instance.pk, reviewer_submitted=True).exists():
+            raise ValidationError("This feedback has already been submitted and is read-only.")
 
     @transaction.atomic
     def save(self, commit=True):
         self.instance.invitation.review._lock_for_transition()
-        self.instance.validate_editable()
-        feedback = super().save(commit)
+        self.validate_editable()
+        feedback = save_own_fields(self)
         if feedback.reviewer_submitted:
             feedback.reviewer_completed()
         return feedback
@@ -185,23 +190,18 @@ class PeerReviewerFeedbackReviewerForm(CheckCharFieldLengthMixin, forms.ModelFor
         widgets = {"reviewer_submitted": forms.HiddenInput()}
 
 
-class PeerReviewerFeedbackEditorForm(CheckCharFieldLengthMixin, forms.ModelForm):
-    def __init__(self, **kwargs):
-        if "instance" in kwargs:
-            feedback = kwargs["instance"]
-            logger.debug("feedback %s", feedback.invitation.review.status)
-            kwargs["initial"]["accept"] = feedback.invitation.review.is_complete
-        self.editor = kwargs.pop("editor", feedback.invitation.editor)
-        super().__init__(**kwargs)
-
-    accept = forms.BooleanField(
-        label="Accept and certify?",
-        required=False,
-        help_text="Leave unchecked to request revisions from the author",
+class PeerReviewerFeedbackEditorForm(forms.ModelForm):
+    action = forms.ChoiceField(
+        choices=[
+            ("draft", "Save draft"),
+            ("revisions", "Request revisions"),
+            ("certify", "Accept and certify"),
+        ]
     )
 
-    def clean_notes_to_author(self):
-        return self._check_char_field_has_content("notes_to_author")
+    def __init__(self, **kwargs):
+        self.editor = kwargs.pop("editor")
+        super().__init__(**kwargs)
 
     def clean(self):
         data = super().clean()
@@ -209,42 +209,57 @@ class PeerReviewerFeedbackEditorForm(CheckCharFieldLengthMixin, forms.ModelForm)
             self.instance.validate_editable()
         except ValidationError as exc:
             raise forms.ValidationError(str(exc.detail[0])) from exc
-        if not self.instance.reviewer_submitted:
+        action = data.get("action")
+        if action != "draft" and not self.instance.reviewer_submitted:
             raise forms.ValidationError("Wait for the reviewer to submit fresh feedback.")
+        if action == "revisions" and len(data.get("notes_to_author", "").strip()) < MIN_REVIEW_COMMENT_LENGTH:
+            self.add_error(
+                "notes_to_author",
+                f"Please provide at least {MIN_REVIEW_COMMENT_LENGTH} characters explaining the requested revisions.",
+            )
         return data
 
     @transaction.atomic
-    def save(self, commit=True):
-        self.instance.invitation.review._lock_for_transition()
+    def save(self):
+        review = self.instance.invitation.review
+        review._lock_for_transition()
+        # re-check under the lock in case the review changed since clean()
         self.instance.validate_editable()
-        feedback = super().save(commit)
-        if self.cleaned_data["accept"]:
-            feedback.invitation.review.set_complete_status(editor=self.editor)
-        else:
+        feedback = save_own_fields(self)
+        action = self.cleaned_data["action"]
+        if action == "certify":
+            review.set_complete_status(editor=self.editor)
+        elif action == "revisions":
             feedback.editor_called_for_revisions(editor=self.editor)
         return feedback
 
     class Meta:
         model = PeerReviewerFeedback
-        fields = ["private_editor_notes", "notes_to_author", "accept"]
+        fields = ["private_editor_notes", "notes_to_author"]
+
+
+class PeerReviewRevisionForm(forms.Form):
+    changes_made = forms.CharField(required=False, max_length=5000, strip=True)
 
 
 class PeerReviewFilterForm(forms.Form):
-    include_closed = forms.BooleanField(required=False)
-    requires_editor_input = forms.BooleanField(required=False)
-    author_changes_requested = forms.BooleanField(required=False)
-    reviewer_feedback_requested = forms.BooleanField(required=False)
-    order_by = forms.ChoiceField(
-        choices=[
-            ("-max_last_modified", "Most recently modified"),
-            ("min_n_accepted_invites", "Least accepted invites"),
-            ("title", "Title"),
-        ],
-        required=False,
-    )
+    # last_activity requires PeerReview.objects.with_progress()
+    ORDERINGS = {
+        "waiting": "last_activity",
+        "recent": "-last_activity",
+        "title": "codebase_release__codebase__title",
+    }
+
+    role = forms.ChoiceField(choices=[(role, role) for role in ROLES], required=False)
+    query = forms.CharField(required=False, max_length=200)
+    queue = forms.ChoiceField(choices=[(queue, queue) for queue in PeerReviewQuerySet.QUEUES], required=False)
+    order_by = forms.ChoiceField(choices=[(key, key) for key in ORDERINGS], required=False)
+
+    def clean_role(self):
+        return self.cleaned_data["role"] or "editor"
+
+    def clean_queue(self):
+        return self.cleaned_data["queue"] or "open"
 
     def clean_order_by(self):
-        data = self.cleaned_data["order_by"]
-        if not data:
-            return "-max_last_modified"
-        return data
+        return self.ORDERINGS[self.cleaned_data["order_by"] or "waiting"]

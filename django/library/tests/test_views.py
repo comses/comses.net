@@ -24,7 +24,7 @@ from core.tests.permissions_base import (
     ResponseStatusCodesMixin,
     ApiAccountMixin,
 )
-from library.forms import PeerReviewerFeedbackReviewerForm
+from library.forms import PeerReviewerFeedbackEditorForm, PeerReviewerFeedbackReviewerForm
 from library.models import (
     ProgrammingLanguage,
     ReleaseLanguage,
@@ -38,6 +38,7 @@ from library.models import (
     GitHubIntegrationConfiguration,
 )
 from library.fs import FileCategories
+from library.review_hub import hub_url
 from library.tests.base import ReviewSetup
 from .base import (
     CodebaseFactory,
@@ -366,11 +367,9 @@ class CodebaseReleaseViewSetTestCase(BaseViewSetTestCase):
         version_number = source_release.version_number
 
         response = self.client.post(
-            closed_review.get_change_closed_url(),
-            {"action": "close"},
-            HTTP_REFERER=source_release.get_absolute_url(),
+            reverse("library:peer-review-workspace-withdraw", kwargs={"slug": closed_review.slug})
         )
-        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.status_code, 200)
 
         response = self.client.post(request_url, HTTP_ACCEPT="application/json")
         self.assertEqual(response.status_code, 200)
@@ -485,8 +484,6 @@ class CodebaseReleaseViewSetTestCase(BaseViewSetTestCase):
         release_count = self.codebase.releases.count()
         response = self.client.post(release.get_request_peer_review_url(), HTTP_ACCEPT="application/json")
         self.assertEqual(response.status_code, 400)
-        response = self.client.post(review.get_change_closed_url(), {"action": "reopen"})
-        self.assertEqual(response.status_code, 400)
         review.refresh_from_db()
         release.refresh_from_db()
         self.assertTrue(review.closed)
@@ -495,26 +492,22 @@ class CodebaseReleaseViewSetTestCase(BaseViewSetTestCase):
         self.assertEqual(review.event_set.count(), 0)
         notify.assert_not_called()
 
-    def test_direct_reopen_rejects_another_active_review(self):
-        self.login(self.submitter, self.user_factory.password)
+    def reopen_as_editor(self, review):
+        editor = self.user_factory.create(username="editor", is_superuser=True)
+        self.client.force_login(editor)
+        url = reverse("library:peer-review-workspace-decision", kwargs={"slug": review.slug})
+        return self.client.post(url, {"action": "reopen"})
+
+    def test_editor_reopen_rejects_another_active_review(self):
         first = ReleaseSetup.setUpPublishableDraftRelease(self.codebase)
         closed_review = PeerReview.objects.create(
             codebase_release=first, submitter=self.submitter.member_profile, closed=True
         )
         second = ReleaseSetup.setUpPublishableDraftRelease(self.codebase)
         PeerReview.objects.create(codebase_release=second, submitter=self.submitter.member_profile)
-        response = self.client.post(closed_review.get_change_closed_url(), {"action": "reopen"})
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.reopen_as_editor(closed_review).status_code, 400)
         closed_review.refresh_from_db()
         self.assertTrue(closed_review.closed)
-
-    def test_invalid_close_action_returns_bad_request(self):
-        self.login(self.submitter, self.user_factory.password)
-        release = ReleaseSetup.setUpPublishableDraftRelease(self.codebase)
-        review = PeerReview.objects.create(codebase_release=release, submitter=self.submitter.member_profile)
-        response = self.client.post(review.get_change_closed_url(), {"action": "invalid"})
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(review.event_set.count(), 0)
 
     def test_both_restart_paths_require_uploaded_files(self):
         self.login(self.submitter, self.user_factory.password)
@@ -524,42 +517,20 @@ class CodebaseReleaseViewSetTestCase(BaseViewSetTestCase):
             submitter=self.submitter.member_profile,
             closed=True,
         )
-        for url, data in (
-            (release.get_request_peer_review_url(), {}),
-            (review.get_change_closed_url(), {"action": "reopen"}),
-        ):
-            with self.subTest(url=url):
-                response = self.client.post(url, data, HTTP_ACCEPT="application/json")
-                self.assertEqual(response.status_code, 400)
+        response = self.client.post(release.get_request_peer_review_url(), HTTP_ACCEPT="application/json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.reopen_as_editor(review).status_code, 400)
         review.refresh_from_db()
         release.refresh_from_db()
         self.assertTrue(review.closed)
         self.assertEqual(release.status, CodebaseRelease.Status.DRAFT)
         self.assertEqual(review.event_set.count(), 0)
 
-    def test_editor_status_endpoint_validates_input_and_rejects_complete(self):
-        editor = self.user_factory.create(username="editor", is_superuser=True)
-        self.login(editor, self.user_factory.password)
-        release = ReleaseSetup.setUpPublishableDraftRelease(self.codebase)
-        review = PeerReview.objects.create(codebase_release=release, submitter=self.submitter.member_profile)
-        url = review.get_absolute_url()
-        for data in (
-            {},
-            {"status": None},
-            {"status": "invalid"},
-            {"status": "complete"},
-        ):
-            with self.subTest(data=data):
-                response = self.client.put(url, data, format="json", HTTP_ACCEPT="application/json")
-                self.assertEqual(response.status_code, 400)
-        review.refresh_from_db()
-        self.assertFalse(review.is_complete)
-        self.assertEqual(review.event_set.count(), 0)
-
 
 class ConcurrentPeerReviewRequestTestCase(TransactionTestCase):
     def setUp(self):
         self.submitter = UserFactory().create(username="submitter")
+        self.editor = UserFactory().create(username="editor", is_superuser=True)
         self.codebase = CodebaseFactory(submitter=self.submitter).create()
         self.release = ReleaseSetup.setUpPublishableDraftRelease(self.codebase)
 
@@ -593,8 +564,9 @@ class ConcurrentPeerReviewRequestTestCase(TransactionTestCase):
                     second_connected.set()
                 client = APIClient()
                 if name == "second" and second_review is not None:
-                    client.force_login(self.submitter)
-                    return client.post(second_review.get_change_closed_url(), {"action": "reopen"})
+                    client.force_authenticate(self.editor)
+                    url = reverse("library:peer-review-workspace-decision", kwargs={"slug": second_review.slug})
+                    return client.post(url, {"action": "reopen"})
                 client.force_authenticate(self.submitter)
                 return client.post(
                     release.get_request_peer_review_url(),
@@ -631,7 +603,7 @@ class ConcurrentPeerReviewRequestTestCase(TransactionTestCase):
             return [first.result(timeout=10), second.result(timeout=10)]
 
     @patch("library.models.PeerReview.send_author_requested_peer_review_email")
-    def test_direct_reopen_serializes_with_request_for_another_release(self, notify):
+    def test_editor_reopen_serializes_with_request_for_another_release(self, notify):
         first_review = PeerReview.objects.create(
             codebase_release=self.release,
             submitter=self.submitter.member_profile,
@@ -1045,40 +1017,53 @@ class PeerReviewInvitationTestCase(ReviewSetup, ResponseStatusCodesMixin, TestCa
         invitation_factory = PeerReviewInvitationFactory(editor=self.editor, reviewer=self.reviewer, review=self.review)
         self.invitation = invitation_factory.create()
 
+    def reply(self, accepted, user=None):
+        self.client.force_login(user or self.reviewer.member_profile.user)
+        return self.client.post(
+            reverse("library:peer-review-workspace-reply", kwargs={"slug": self.review.slug}), {"accepted": accepted}
+        )
+
     def test_accept_invitation_multiple_times(self):
-        url = self.invitation.get_absolute_url()
-        get_invitation_page_response = self.client.get(url)
-        self.assertResponseOk(get_invitation_page_response)
-        post_invitation_page_response = self.client.post(url, data={"accepted": True})
-        self.assertResponseFound(post_invitation_page_response)
-
-        feedback = self.invitation.latest_feedback
-
-        get_invitation_page_response_again = self.client.get(url)
-        # going back to the invitation page after accepting redirects to latest feedback
-        self.assertRedirects(get_invitation_page_response_again, feedback.get_absolute_url())
-        post_invitation_page_response_again = self.client.post(url, data={"accepted": True})
-        self.assertRedirects(post_invitation_page_response_again, feedback.get_absolute_url())
+        self.assertEqual(self.reply(True).status_code, 200)
+        self.assertEqual(self.reply(True).status_code, 200)
+        self.invitation.refresh_from_db()
+        self.assertTrue(self.invitation.accepted)
+        self.assertEqual(self.invitation.feedback_set.count(), 1)
 
     def test_accept_after_decline(self):
-        url = self.invitation.get_absolute_url()
-        get_invitation_page_response = self.client.get(url)
-        self.assertResponseOk(get_invitation_page_response)
-        post_invitation_page_response = self.client.post(url, data={"accepted": False})
-        self.assertResponseFound(post_invitation_page_response)
-        self.assertRedirects(post_invitation_page_response, url)
+        self.assertEqual(self.reply(False).status_code, 200)
+        # candidate reviewers are allowed to decline again, and to accept after declining
+        self.assertEqual(self.reply(False).status_code, 200)
+        response = self.reply(True)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["invitation"]["draft"], self.invitation.latest_feedback.pk)
 
-        get_invitation_page_response_again = self.client.get(url)
-        self.assertContains(get_invitation_page_response_again, "declined this invitation")
-        # candidate reviewers are allowed to decline again
-        post_invitation_page_response_again = self.client.post(url, data={"accepted": False})
-        self.assertRedirects(post_invitation_page_response_again, url)
-        # candidate reviewers are allowed to accept after declining
-        accept_invitation_response = self.client.post(url, data={"accepted": True})
-        self.assertRedirects(
-            accept_invitation_response,
-            self.invitation.latest_feedback.get_absolute_url(),
-        )
+    def test_only_the_invited_reviewer_can_reply(self):
+        self.assertEqual(self.reply(True, user=self.submitter).status_code, 404)
+        self.invitation.refresh_from_db()
+        self.assertIsNone(self.invitation.accepted)
+
+    def test_emailed_links_open_the_review_in_the_hub(self):
+        url = self.invitation.get_absolute_url()
+        self.assertTrue(self.client.get(url).url.startswith(reverse("account_login")))
+        self.client.force_login(self.reviewer.member_profile.user)
+        self.assertRedirects(self.client.get(url), hub_url(self.review, "reviewer"), fetch_redirect_response=False)
+        assign_perm("library.change_peerreview", self.editor.user)
+        self.client.force_login(self.editor.user)
+        self.assertRedirects(self.client.get(url), hub_url(self.review, "editor"), fetch_redirect_response=False)
+        self.client.force_login(self.submitter)
+        self.assertEqual(self.client.get(url).status_code, 404)
+
+    def test_review_link_opens_the_review_in_the_users_role(self):
+        url = self.review.get_absolute_url()
+        self.client.force_login(self.submitter)
+        self.assertRedirects(self.client.get(url), hub_url(self.review, "author"), fetch_redirect_response=False)
+        self.client.force_login(self.reviewer.member_profile.user)
+        self.assertRedirects(self.client.get(url), hub_url(self.review, "reviewer"), fetch_redirect_response=False)
+        self.client.force_login(self.editor.user)
+        self.assertEqual(self.client.get(url).status_code, 404)
+        assign_perm("library.change_peerreview", self.editor.user)
+        self.assertRedirects(self.client.get(url), hub_url(self.review, "editor"), fetch_redirect_response=False)
 
     def test_resend_invitation(self):
         # date_sent field should be updated when resending an invitation
@@ -1096,13 +1081,12 @@ class PeerReviewInvitationTestCase(ReviewSetup, ResponseStatusCodesMixin, TestCa
     def test_review_record_apis_cannot_bypass_workflows(self):
         assign_perm("library.change_peerreview", self.editor.user)
         self.client.force_login(self.editor.user)
-        for resource in ("invitations", "feedback"):
-            response = self.client.post(
-                f"/reviews/{self.review.slug}/editor/{resource}/",
-                {},
-                HTTP_ACCEPT="application/json",
-            )
-            self.assertEqual(response.status_code, 405)
+        response = self.client.post(
+            f"/reviews/{self.review.slug}/editor/invitations/",
+            {},
+            HTTP_ACCEPT="application/json",
+        )
+        self.assertEqual(response.status_code, 405)
 
     def test_send_invitation_validates_reviewer_id(self):
         assign_perm("library.change_peerreview", self.editor.user)
@@ -1136,6 +1120,24 @@ class PeerReviewInvitationTestCase(ReviewSetup, ResponseStatusCodesMixin, TestCa
         invitation = self.review.invitation_set.get(reviewer=reviewer)
         self.assertEqual(invitation.candidate_reviewer_id, candidate.member_profile.pk)
 
+    def test_cannot_invite_the_author_or_invite_twice(self):
+        assign_perm("library.change_peerreview", self.editor.user)
+        self.client.force_login(self.editor.user)
+        author = PeerReviewer.objects.create(member_profile=self.submitter.member_profile)
+        release_author_user = self.user_factory.create(username="release-author")
+        release_author = PeerReviewer.objects.create(member_profile=release_author_user.member_profile)
+        self.review.codebase_release.submitter = release_author_user
+        self.review.codebase_release.save(update_fields=["submitter"])
+        for reviewer in (author, release_author, self.reviewer):
+            response = self.client.post(
+                f"/reviews/{self.review.slug}/editor/invitations/send_invitation/",
+                json.dumps({"id": reviewer.pk}),
+                content_type="application/json",
+                HTTP_ACCEPT="application/json",
+            )
+            self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.review.invitation_set.count(), 1)
+
     def test_closed_review_rejects_resends_and_invitation_responses(self):
         assign_perm("library.change_peerreview", self.editor.user)
         self.client.force_login(self.editor.user)
@@ -1146,8 +1148,7 @@ class PeerReviewInvitationTestCase(ReviewSetup, ResponseStatusCodesMixin, TestCa
             HTTP_ACCEPT="application/json",
         )
         self.assertEqual(response.status_code, 400)
-        response = self.client.post(self.invitation.get_absolute_url(), {"accepted": True})
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self.reply(True).status_code, 400)
         self.invitation.refresh_from_db()
         self.assertIsNone(self.invitation.accepted)
         self.assertEqual(self.invitation.date_sent, sent_at)
@@ -1177,14 +1178,32 @@ class PeerReviewFeedbackTestCase(ReviewSetup, ResponseStatusCodesMixin, TestCase
     def setUp(self):
         self.feedback = self.invitation.latest_feedback
 
-    def test_can_only_access_feedback_if_invitation_accepted(self):
-        feedback = self.invitation.accept()
-        response_accept = self.client.get(feedback.get_absolute_url())
-        self.assertResponseOk(response_accept)
+    COMPLETE = dict(has_narrative_documentation=True, has_clean_code=True, is_runnable=True)
 
+    def save_feedback(self, feedback, **data):
+        self.client.force_login(self.reviewer.member_profile.user)
+        url = reverse("library:peer-review-workspace-feedback", kwargs={"slug": self.review.slug})
+        return self.client.post(url, {"feedback_id": feedback.pk, "reviewer_submitted": False, **data})
+
+    def test_can_only_update_feedback_if_invitation_accepted(self):
+        feedback = self.invitation.accept()
+        self.assertEqual(self.save_feedback(feedback, runnable_comments="Runs fine in NetLogo 6").status_code, 200)
         self.invitation.decline()
-        response_decline = self.client.get(feedback.get_absolute_url())
-        self.assertResponsePermissionDenied(response_decline)
+        self.assertEqual(self.save_feedback(feedback, runnable_comments="Changed").status_code, 400)
+        feedback.refresh_from_db()
+        self.assertEqual(feedback.runnable_comments, "Runs fine in NetLogo 6")
+
+    def test_submitting_feedback_requires_a_recommendation(self):
+        feedback = self.invitation.accept()
+        complete = dict(reviewer_submitted=True, **self.COMPLETE)
+        response = self.save_feedback(feedback, **complete)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("recommendation", response.json())
+        self.assertEqual(self.save_feedback(feedback, recommendation="accept", **complete).status_code, 200)
+        feedback.refresh_from_db()
+        self.assertTrue(feedback.reviewer_submitted)
+        self.review.refresh_from_db()
+        self.assertEqual(self.review.status, ReviewStatus.AWAITING_EDITOR_FEEDBACK)
 
     def test_cannot_update_feedback_on_complete_review(self):
         feedback = self.invitation.accept()
@@ -1193,24 +1212,38 @@ class PeerReviewFeedbackTestCase(ReviewSetup, ResponseStatusCodesMixin, TestCase
         form = PeerReviewerFeedbackReviewerForm(data.copy(), instance=feedback)
         self.assertFalse(form.is_valid())
 
-    def test_cancelled_feedback_urls_cannot_read_or_write_discarded_drafts(self):
+    def test_feedback_is_read_only_while_the_author_revises(self):
+        # another reviewer's feedback led the editor to request revisions
+        feedback = self.invitation.accept()
+        self.review.status = ReviewStatus.AWAITING_AUTHOR_CHANGES
+        self.review.save(update_fields=["status"])
+        self.assertIsNone(self.workspace(self.reviewer.member_profile.user, "reviewer").json()["invitation"]["draft"])
+        response = self.save_feedback(feedback, recommendation="accept", reviewer_submitted=True, **self.COMPLETE)
+        self.assertEqual(response.status_code, 400)
+        self.review.refresh_from_db()
+        self.assertEqual(self.review.status, ReviewStatus.AWAITING_AUTHOR_CHANGES)
+
+    def test_closed_feedback_is_locked_and_available_again_after_reopening(self):
         release = ReleaseSetup.setUpPublishableDraftRelease(self.codebase)
         self.review.codebase_release = release
         self.review.save(update_fields=["codebase_release"])
         feedback = self.invitation.accept()
-        url = feedback.get_absolute_url()
         self.review.close(self.submitter.member_profile)
+        with self.assertRaises(ValidationError):
+            feedback.validate_editable()
         self.review.reopen(self.submitter.member_profile)
-        self.assertEqual(self.client.get(url).status_code, 404)
-        self.assertEqual(self.client.post(url, {"reviewer_submitted": True}).status_code, 404)
-        self.assertEqual(self.invitation.feedback_set.count(), 0)
+        response = self.workspace(self.reviewer.member_profile.user, "reviewer")
+        self.assertEqual(response.json()["invitation"]["draft"], feedback.pk)
+        self.assertEqual(self.invitation.feedback_set.count(), 1)
 
-    def test_close_with_submitted_feedback_requires_curatorial_handling(self):
+    def test_author_cannot_withdraw_once_feedback_is_submitted(self):
         feedback = self.invitation.accept()
         feedback.reviewer_submitted = True
         feedback.save(update_fields=["reviewer_submitted"])
         self.client.force_login(self.submitter)
-        response = self.client.post(self.review.get_change_closed_url(), {"action": "close"})
+        response = self.client.post(
+            reverse("library:peer-review-workspace-withdraw", kwargs={"slug": self.review.slug})
+        )
         self.assertEqual(response.status_code, 400)
         feedback.refresh_from_db()
         self.assertTrue(feedback.reviewer_submitted)
@@ -1219,6 +1252,7 @@ class PeerReviewFeedbackTestCase(ReviewSetup, ResponseStatusCodesMixin, TestCase
 
     def test_feedback_url_must_match_its_invitation(self):
         self.invitation.accept()
+        self.client.force_login(self.reviewer.member_profile.user)
         url = reverse(
             "library:peer-review-feedback-edit",
             kwargs={
@@ -1228,8 +1262,129 @@ class PeerReviewFeedbackTestCase(ReviewSetup, ResponseStatusCodesMixin, TestCase
         )
         self.assertEqual(self.client.get(url).status_code, 404)
 
-    def test_editor_feedback_requires_editor_permission(self):
-        self.assertIn(self.client.get(self.feedback.get_editor_url()).status_code, (302, 403))
+    def test_editorial_queue_is_limited_to_editors(self):
+        self.client.force_login(self.reviewer.member_profile.user)
+        slug = {"slug": self.review.slug}
+        self.assertEqual(self.client.get(f"{reverse('library:peer-review-dashboard')}?view=editorial").status_code, 403)
+        for params in ({}, {"role": "editor"}):
+            self.assertEqual(self.client.get(reverse("library:peer-review-dashboard-data"), params).status_code, 403)
+            url = reverse("library:peer-review-workspace", kwargs=slug)
+            self.assertEqual(self.client.get(url, params).status_code, 403)
+        decision = self.client.post(
+            reverse("library:peer-review-workspace-decision", kwargs=slug), {"action": "close", "reason": "spam"}
+        )
+        self.assertEqual(decision.status_code, 403)
+        self.review.refresh_from_db()
+        self.assertFalse(self.review.closed)
+
+
+class PeerReviewRoleVisibilityTestCase(ReviewSetup, TestCase):
+    """Reviewers see only their own part of a review, and authors see the editor's letters but not the reviewers"""
+
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        cls.setUpReviewData()
+        second = cls.user_factory.create(username="second-reviewer")
+        cls.other_reviewer = PeerReviewer.objects.create(member_profile=second.member_profile)
+        cls.outsider = cls.user_factory.create(username="outsider")
+        assign_perm("library.change_peerreview", cls.editor.user)
+        notes = {}
+        for reviewer in (cls.reviewer, cls.other_reviewer):
+            invitation = PeerReviewInvitationFactory(editor=cls.editor, reviewer=reviewer, review=cls.review).create()
+            feedback = invitation.accept()
+            name = reviewer.member_profile.user.username
+            feedback.recommendation = "revise"
+            feedback.private_reviewer_notes = f"private note from {name}"
+            feedback.reviewer_submitted = True
+            feedback.save()
+            feedback.reviewer_completed()
+            notes[name] = feedback
+        decision = notes[cls.other_reviewer.member_profile.user.username]
+        form = PeerReviewerFeedbackEditorForm(
+            data={
+                "action": "revisions",
+                "notes_to_author": "Letter to the author about units",
+                "private_editor_notes": "Editors only: a secret",
+            },
+            instance=decision,
+            editor=cls.editor,
+        )
+        assert form.is_valid(), form.errors
+        form.save()
+
+    def test_only_editors_list_reviewers(self):
+        url = reverse("library:peerreviewer-list")
+        self.assertIn(self.client.get(url, HTTP_ACCEPT="application/json").status_code, (401, 403))
+        self.client.force_login(self.reviewer.member_profile.user)
+        self.assertEqual(self.client.get(url, HTTP_ACCEPT="application/json").status_code, 403)
+        self.client.force_login(self.editor.user)
+        self.assertEqual(self.client.get(url, HTTP_ACCEPT="application/json").status_code, 200)
+
+    def test_reviewers_see_only_their_own_part(self):
+        response = self.workspace(self.reviewer.member_profile.user, "reviewer")
+        self.assertEqual(response.status_code, 200)
+        own = self.reviewer.member_profile.user.username
+        other = self.other_reviewer.member_profile
+        self.assertEqual(
+            {item["reviewerName"] for item in response.json()["feedback"]}, {self.reviewer.member_profile.name}
+        )
+        for hidden in (other.name, other.user.username, "Editors only: a secret", "Letter to the author"):
+            self.assertNotContains(response, hidden)
+        self.assertContains(response, f"private note from {own}")
+
+    def test_authors_see_letters_but_not_reviewers(self):
+        response = self.workspace(self.submitter, "author")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["feedback"], [])
+        self.assertContains(response, "Letter to the author about units")
+        for reviewer in (self.reviewer, self.other_reviewer):
+            self.assertNotContains(response, reviewer.member_profile.name)
+            self.assertNotContains(response, reviewer.member_profile.user.username)
+        self.assertNotContains(response, "Editors only: a secret")
+
+    def test_authors_cannot_find_reviews_by_reviewer(self):
+        self.client.force_login(self.submitter)
+        url = reverse("library:peer-review-dashboard-data")
+        params = {"role": "author", "queue": "all"}
+        self.assertEqual(self.client.get(url, params).json()["count"], 1)
+        name = self.reviewer.member_profile.user.username
+        self.assertEqual(self.client.get(url, {**params, "query": name}).json()["count"], 0)
+
+    def test_authors_open_reviews_start_with_those_waiting_on_them(self):
+        def review(**fields):
+            release = self.codebase_factory.create().create_release(initialize=False)
+            return PeerReview.objects.create(
+                codebase_release=release, submitter=self.submitter.member_profile, **fields
+            )
+
+        waiting_on_reviewers = review(status=ReviewStatus.AWAITING_REVIEWER_FEEDBACK)
+        waiting_on_author = review(status=ReviewStatus.AWAITING_AUTHOR_CHANGES)
+        finished = [review(status=ReviewStatus.COMPLETE), review(closed=True)]
+        self.client.force_login(self.submitter)
+        data = self.client.get(reverse("library:peer-review-dashboard-data"), {"role": "author"}).json()
+        slugs = [item["slug"] for item in data["results"]]
+        # the newer review waiting on the author comes before the older one waiting on reviewers
+        self.assertLess(slugs.index(str(waiting_on_author.slug)), slugs.index(str(waiting_on_reviewers.slug)))
+        flags = [item["needsAction"] for item in data["results"]]
+        self.assertEqual(flags, sorted(flags, reverse=True))
+        for item in finished:
+            self.assertNotIn(str(item.slug), slugs)
+        self.assertEqual(data["count"], data["queueCounts"]["open"])
+
+    def test_people_without_a_part_see_nothing(self):
+        for role in ("reviewer", "author"):
+            self.assertEqual(self.workspace(self.outsider, role).status_code, 404)
+            url = reverse("library:peer-review-dashboard-data")
+            self.assertEqual(self.client.get(url, {"role": role, "queue": "all"}).json()["count"], 0)
+
+    def test_editor_workspace_handles_legacy_invitation_without_reviewer(self):
+        invitation = self.review.invitation_set.get(reviewer=self.reviewer)
+        type(invitation).objects.filter(pk=invitation.pk).update(reviewer=None)
+        response = self.workspace(self.editor.user, "editor")
+        self.assertEqual(response.status_code, 200)
+        names = {item["reviewerName"] for item in response.json()["feedback"]}
+        self.assertIn(self.reviewer.member_profile.name, names)
 
 
 class GitHubWebhookTestCase(ResponseStatusCodesMixin, TestCase):
