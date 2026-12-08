@@ -848,8 +848,8 @@ class PeerReviewSummarySerializer(serializers.Serializer):
         data = super().to_representation(review)
         role = self.context["role"]
         release = review.codebase_release
-        # reviewers can only open an unpublished release through its share link
-        data["model_url"] = release.share_url if role == "reviewer" else release.get_absolute_url()
+        # only its author can open an unpublished release without the share link
+        data["model_url"] = release.get_absolute_url() if role == "author" or release.live else release.share_url
         data["edit_url"] = release.get_edit_url() if role == "author" else ""
         data["publish_url"] = release.get_publish_url() if role == "author" and release.is_review_complete else ""
         data["published"] = release.live

@@ -2910,6 +2910,9 @@ class PeerReview(models.Model):
             self.codebase_release.status = CodebaseRelease.Status.UNDER_REVIEW
             self.codebase_release.save(update_fields=["status"])
         self.closed = False
+        # closing used to delete drafts, which accepted reviewers need to give feedback
+        for invitation in self.invitation_set.filter(accepted=True, feedback_set__isnull=True):
+            invitation.feedback_set.create()
         self.log(
             message="Peer review reopened; feedback and invitation responses retained.",
             action=PeerReviewEvent.REVIEW_REOPENED,
