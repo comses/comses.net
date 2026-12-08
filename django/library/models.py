@@ -64,7 +64,7 @@ from .fs import (
     FileCategories,
     MessageLevels,
 )
-from .metadata import CodeMetaConverter, DataCiteConverter, CitationFileFormatConverter
+from .metadata import CodeMetaConverter, DataCiteConverter, CitationFileFormatConverter, coerce_codemeta
 
 logger = logging.getLogger(__name__)
 
@@ -2409,39 +2409,67 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             )
         self.version_number = version_number
 
+    @transaction.atomic
     def save(self, rebuild_metadata=True, defer_fs=True, **kwargs):
-        """save the release and optionally rebuild metadata by updating codemeta_snapshot
-        and rebuilding the filesystem metadata. If defer_fs is True (default), the filesystem rebuild
-        will be deferred to an async task"""
+        """Save release metadata and refresh generated archive files after commit by default."""
         if not rebuild_metadata:
+            return super().save(**kwargs)
+
+        creating = self._state.adding
+        if creating:
+            # Conversion reads related objects and needs a saved release.
             super().save(**kwargs)
-        else:
-            if not self.pk:
-                # save first so m2m/reverse relations used by codemeta generation can be accessed
-                # do not mess with the filesystem if this is a new release
-                super().save(**kwargs)
-                self.codemeta_snapshot = self.codemeta.dict(serialize=True)
-                super().save(update_fields=["codemeta_snapshot"])
+        old_snapshot = self.codemeta_snapshot
+        try:
+            self.codemeta_snapshot = self.codemeta.dict(serialize=True)
+        except Exception as exc:
+            if not self.live:
+                raise
+            logger.exception("Could not generate published CodeMeta for release %s", self.pk)
+            # Publication sets status in memory before saving. Only a previously
+            # published row can supply a fallback, never the draft or a copied release.
+            snapshot = None if creating else self._stored_published_codemeta()
+            if snapshot is None:
+                raise ValidationError(_("Could not generate CodeMeta and no valid published snapshot exists.")) from exc
+            self.codemeta_snapshot = snapshot
+            return super().save(**kwargs)
+
+        if creating:
+            return super().save(update_fields=["codemeta_snapshot"])
+        super().save(**kwargs)
+        if old_snapshot != self.codemeta_snapshot:
+            if defer_fs:
+                from .tasks import update_fs_release_metadata
+
+                logger.info(
+                    "Queueing async release metadata rebuild release_id=%s codebase_id=%s version=%s",
+                    self.id,
+                    self.codebase_id,
+                    self.version_number,
+                )
+                transaction.on_commit(lambda release_id=self.id: update_fs_release_metadata(release_id))
             else:
-                logger.debug("Building codemeta for release: %s", self)
-                old_codemeta = self.codemeta_snapshot
-                self.codemeta_snapshot = self.codemeta.dict(serialize=True)
-                super().save(**kwargs)
+                self.get_fs_api().rebuild_metadata()
 
-                if old_codemeta != self.codemeta_snapshot:
-                    if defer_fs:
-                        from .tasks import update_fs_release_metadata
-
-                        # Schedule after transaction commit so the worker can reliably read the release row.
-                        logger.info(
-                            "Queueing async release metadata rebuild release_id=%s codebase_id=%s version=%s",
-                            self.id,
-                            self.codebase_id,
-                            self.version_number,
-                        )
-                        transaction.on_commit(lambda release_id=self.id: update_fs_release_metadata(release_id))
-                    else:
-                        self.get_fs_api().rebuild_metadata()
+    def _stored_published_codemeta(self):
+        # Lock only on fallback so a stale instance cannot restore an older snapshot.
+        snapshot = (
+            CodebaseRelease.objects.select_for_update()
+            .filter(pk=self.pk, status=self.Status.PUBLISHED, version_number=self.version_number)
+            .values_list("codemeta_snapshot", flat=True)
+            .first()
+        )
+        if (
+            isinstance(snapshot, dict)
+            and snapshot.get("@type") == "SoftwareSourceCode"
+            and snapshot.get("@context") == "https://w3id.org/codemeta/3.0"
+            and snapshot.get("version") == self.version_number
+            and snapshot.get("@id")
+            and snapshot["@id"] in (self.comses_permanent_url, self.permanent_url)
+            and coerce_codemeta(snapshot) is not None
+        ):
+            return snapshot
+        return None
 
     @classmethod
     def get_indexed_objects(cls):

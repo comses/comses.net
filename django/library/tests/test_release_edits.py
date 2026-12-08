@@ -40,6 +40,75 @@ class PublishedMetadataEditTests(TestCase):
             self.assertFalse(self.release.peer_reviewed)
             self.assertFalse(self.release.is_published)
 
+    def test_failed_codemeta_refresh_preserves_published_doi_snapshot(self):
+        doi = f"{settings.DATACITE_PREFIX}/published"
+        self.release.doi = doi
+        self.release.publish()
+        original = self.client.get(self.url, HTTP_ACCEPT="application/ld+json").json()
+        self.assertEqual(original["@id"], f"https://doi.org/{doi}")
+        self.assertEqual(original["version"], self.release.version_number)
+        archive = self.release.get_fs_api().archivepath
+        archive_digest = hashlib.sha256(archive.read_bytes()).digest()
+
+        with patch(
+            "library.metadata.CodeMetaConverter.license_to_creative_work", side_effect=ValueError("conversion failed")
+        ):
+            response = self.client.patch(
+                self.url, {"releaseNotes": "Corrected notes"}, format="json", HTTP_ACCEPT="application/json"
+            )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.release.refresh_from_db()
+        self.assertEqual(self.release.release_notes.raw, "Corrected notes")
+        self.assertEqual(self.release.codemeta_snapshot, original)
+        self.assertEqual(self.client.get(self.url, HTTP_ACCEPT="application/ld+json").json(), original)
+        self.assertEqual(hashlib.sha256(archive.read_bytes()).digest(), archive_digest)
+
+        self.release.save(defer_fs=False)
+        with ZipFile(archive) as package:
+            refreshed = json.loads(package.read("codemeta.json"))
+        self.assertEqual(refreshed["releaseNotes"], "Corrected notes")
+        self.assertEqual(refreshed["@id"], original["@id"])
+
+    def test_failed_codemeta_conversion_blocks_first_publication(self):
+        draft = self.release.codemeta_snapshot
+        self.assertNotIn("@id", draft)
+        archive = self.release.get_fs_api().archivepath
+        with patch(
+            "library.metadata.CodeMetaConverter.license_to_creative_work", side_effect=ValueError("conversion failed")
+        ):
+            response = self.client.post(
+                self.url + "publish/",
+                {"versionNumber": self.release.version_number},
+                format="json",
+                HTTP_ACCEPT="application/json",
+            )
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("no valid published snapshot", str(response.data))
+        self.release.refresh_from_db()
+        self.parent.refresh_from_db()
+        self.assertFalse(self.release.is_published)
+        self.assertIsNone(self.release.first_published_at)
+        self.assertFalse(self.parent.live)
+        self.assertEqual(self.release.codemeta_snapshot, draft)
+        self.assertFalse(archive.exists())
+        self.client.force_authenticate(None)
+        self.assertIn(self.client.get(self.url, HTTP_ACCEPT="application/ld+json").status_code, (403, 404))
+
+    def test_failed_refresh_rejects_a_snapshot_from_a_different_release(self):
+        self.release.publish()
+        wrong_record = {**self.release.codemeta_snapshot, "@id": "https://example.org/other-release"}
+        self.parent.releases.filter(pk=self.release.pk).update(codemeta_snapshot=wrong_record)
+        with patch(
+            "library.metadata.CodeMetaConverter.license_to_creative_work", side_effect=ValueError("conversion failed")
+        ):
+            response = self.client.patch(
+                self.url, {"releaseNotes": "Corrected notes"}, format="json", HTTP_ACCEPT="application/json"
+            )
+        self.assertEqual(response.status_code, 400, response.data)
+        self.release.refresh_from_db()
+        self.assertNotEqual(self.release.release_notes.raw, "Corrected notes")
+        self.assertEqual(self.release.codemeta_snapshot, wrong_record)
+
     def test_published_corrections_preserve_payload(self):
         doi = f"{settings.DATACITE_PREFIX}/published"
         self.release.doi = doi

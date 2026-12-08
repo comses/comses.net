@@ -180,7 +180,9 @@ class CodeMetaConverter:
         return lang
 
     @classmethod
-    def _convert_release(cls, release) -> CodeMeta:
+    def convert_release(cls, release) -> CodeMeta:
+        if not release.live:
+            return cls._convert_codebase_minimal(release.codebase)
         codebase = release.codebase
         return CodeMeta(
             **cls._common_codebase_fields(codebase),
@@ -224,19 +226,6 @@ class CodeMetaConverter:
             type_="SoftwareSourceCode",
             name=codebase.title,
         )
-
-    @classmethod
-    def convert_release(cls, release) -> CodeMeta:
-        if not release.live:
-            logger.info("unpublished release %s, return minimal codemeta", release)
-            return cls._convert_codebase_minimal(release.codebase)
-        try:
-            return cls._convert_release(release)
-        except Exception as e:
-            # in case something goes horribly wrong, log the error and return a valid but
-            # minimal codemeta object
-            logger.exception(f"Error when generating codemeta for release {release}: {e}")
-            return cls._convert_codebase_minimal(release.codebase)
 
     @classmethod
     def convert_codebase(cls, codebase) -> CodeMeta:
