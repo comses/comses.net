@@ -51,3 +51,21 @@ export function parseDates(data: any, keys: string[]) {
     }
   }
 }
+
+/** A short date like "Mar 4, 2026", omitting the year when it is this year */
+export function formatDate(date: string | null | undefined, fallback = "Never") {
+  if (!date) return fallback;
+  const value = new Date(date);
+  return value.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: value.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
+  });
+}
+
+/** Whole days since a date, like "Today", "1 day" or "12 days" */
+export function daysSince(date: string) {
+  const days = Math.max(0, Math.floor((Date.now() - new Date(date).getTime()) / 86_400_000));
+  if (days === 0) return "Today";
+  return days === 1 ? "1 day" : `${days} days`;
+}

@@ -138,59 +138,35 @@ export type MetricsChartSelection =
   | "releases-by-os"
   | "total-downloads";
 
-export interface ReviewEvent {
-  dateCreated: string;
-  action: string;
-  message: string;
-  author: {
-    name: string;
-    absoluteUrl: string;
-  };
-}
-
 export interface Reviewer {
   id: number;
   isActive: boolean;
+  dateCreated?: string;
   memberProfile: RelatedMemberProfile;
   memberProfileId: number;
   programmingLanguages: string[];
   subjectAreas: string[];
   notes: string;
-}
-
-export interface ReviewerFeedback {
-  id: number;
-  dateCreated: string;
-  lastModified: string;
-  invitation: number;
-  recommendation?: "revise" | "accept";
-  privateReviewerNotes: string;
-  privateEditorNotes: string;
-  notesToAuthor: string;
-  hasNarrativeDocumentation: boolean;
-  narrativeDocumentationComments: string;
-  hasCleanCode: boolean;
-  cleanCodeComments: string;
-  isRunnable: boolean;
-  runnableComments: string;
-  reviewerSubmitted: boolean;
-  editorUrl: string;
-  reviewerName: string;
-  reviewStatus:
-    | "Awaiting reviewer feedback"
-    | "Awaiting editor feedback"
-    | "Awaiting author release changes"
-    | "Review is complete";
+  lastActive?: string | null;
+  invitationsSent?: number;
+  invitationsAccepted?: number;
+  currentReviews?: number;
+  reviewsCompleted?: number;
+  reviewsCompletedLastYear?: number;
 }
 
 export interface ReviewInvitation {
   id: number;
   slug: string;
-  candidateReviewer: RelatedMemberProfile;
-  reviewer: Reviewer;
+  url: string;
+  candidateReviewer: number;
+  reviewer: Reviewer | null;
   dateCreated: string;
   dateSent: string;
   expirationDate: string;
+  isExpired: boolean;
+  feedbackDueDate: string | null;
+  isFeedbackOverdue: boolean;
   optionalMessage: string;
   optionalMessageMarkupType: string;
   accepted: boolean | null;
@@ -420,12 +396,6 @@ export interface UserSearchQueryParams {
   query?: string;
   page?: number;
   tags?: string[];
-}
-
-export interface ReviewerFilterParams {
-  includeInactive?: boolean;
-  name?: string;
-  programmingLanguages?: string[];
 }
 
 export interface FeedItem {

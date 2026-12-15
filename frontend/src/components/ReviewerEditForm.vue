@@ -164,7 +164,7 @@ async function createOrUpdate() {
   } else {
     response = await create(values);
   }
-  if (Object.keys(errors.value).length === 0) emit("success", response.data);
+  if (response.status < 400) emit("success", response.data);
 }
 
 watch(

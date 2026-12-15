@@ -29,7 +29,6 @@ from ..models import (
     PeerReview,
     PeerReviewEvent,
     PeerReviewer,
-    PeerReviewerFeedback,
     ReviewStatus,
 )
 
@@ -55,43 +54,24 @@ class PeerReviewTransitionTest(BaseModelTestCase):
         )
 
     @patch("library.models.PeerReview.send_author_requested_peer_review_email")
-    def test_cancel_discards_only_drafts_and_reuses_invitation_links(self, notify):
+    def test_close_and_reopen_preserve_drafts_and_invitation_responses(self, notify):
         invitation = self.create_invitation()
-        old_feedback = invitation.feedback_set.create(runnable_comments="Unsubmitted work")
+        feedback = invitation.feedback_set.create(runnable_comments="Unsubmitted work")
         invitation_url = invitation.get_absolute_url()
         sent_at = invitation.date_sent
         self.review.close(self.user.member_profile)
-        self.assertFalse(PeerReviewerFeedback.objects.filter(pk=old_feedback.pk).exists())
         with self.assertRaises(ValidationError):
-            old_feedback.validate_editable()
-        with self.assertRaises(ValidationError):
-            invitation.latest_feedback
-        self.assertEqual(invitation.feedback_set.count(), 0)
+            feedback.validate_editable()
         self.assertTrue(self.review.reopen(self.user.member_profile))
         invitation.refresh_from_db()
-        self.assertIsNone(invitation.accepted)
+        self.assertTrue(invitation.accepted)
         self.assertEqual(invitation.get_absolute_url(), invitation_url)
         self.assertEqual(invitation.date_sent, sent_at)
-        self.assertEqual(invitation.feedback_set.count(), 0)
-        fresh_feedback = invitation.accept()
-        self.assertNotEqual(fresh_feedback.pk, old_feedback.pk)
-        self.assertFalse(fresh_feedback.reviewer_submitted)
-        self.assertEqual(self.review.status, ReviewStatus.AWAITING_REVIEWER_FEEDBACK)
+        self.assertEqual(invitation.latest_feedback.pk, feedback.pk)
+        feedback.refresh_from_db()
+        self.assertEqual(feedback.runnable_comments, "Unsubmitted work")
         self.assertFalse(self.review.reopen(self.user.member_profile))
-        self.assertEqual(invitation.feedback_set.count(), 1)
         notify.assert_called_once()
-
-    def test_reopen_discards_drafts_retained_by_legacy_close(self):
-        invitation = self.create_invitation()
-        feedback = invitation.feedback_set.create(runnable_comments="Old draft")
-        PeerReview.objects.filter(pk=self.review.pk).update(closed=True)
-        self.assertTrue(self.review.reopen(self.user.member_profile))
-        self.assertFalse(PeerReviewerFeedback.objects.filter(pk=feedback.pk).exists())
-        invitation.refresh_from_db()
-        self.assertIsNone(invitation.accepted)
-        fresh_feedback = invitation.accept()
-        self.assertNotEqual(fresh_feedback.pk, feedback.pk)
-        self.assertFalse(fresh_feedback.reviewer_submitted)
 
     def test_cancel_preserves_submitted_feedback_and_editor_notes(self):
         invitation = self.create_invitation()
@@ -138,14 +118,15 @@ class PeerReviewTransitionTest(BaseModelTestCase):
         self.assertTrue(feedback.reviewer_submitted)
 
     def test_author_changes_status_requires_curatorial_cancellation(self):
-        self.review.editor_change_review_status(self.user.member_profile, ReviewStatus.AWAITING_AUTHOR_CHANGES)
+        self.review.status = ReviewStatus.AWAITING_AUTHOR_CHANGES
+        self.review.save()
         with self.assertRaises(ValidationError):
             self.review.close(self.user.member_profile)
         self.review.refresh_from_db()
         self.assertFalse(self.review.closed)
 
     def test_expired_invitations_require_resending_after_reopen(self):
-        invitation = self.create_invitation()
+        invitation = self.create_invitation(accepted=None)
         sent_at = timezone.now() - timedelta(days=settings.PEER_REVIEW_INVITATION_EXPIRATION + 1)
         type(invitation).objects.filter(pk=invitation.pk).update(date_sent=sent_at)
         self.review.close(self.user.member_profile)
@@ -196,14 +177,6 @@ class PeerReviewTransitionTest(BaseModelTestCase):
         self.review.refresh_from_db()
         self.assertTrue(self.review.closed)
 
-    def test_status_selector_cannot_certify_or_demote_completed_reviews(self):
-        with self.assertRaises(ValidationError):
-            self.review.editor_change_review_status(self.user.member_profile, ReviewStatus.COMPLETE)
-        self.review.status = ReviewStatus.COMPLETE
-        self.review.save()
-        with self.assertRaises(ValidationError):
-            self.review.editor_change_review_status(self.user.member_profile, ReviewStatus.AWAITING_REVIEWER_FEEDBACK)
-
     @patch("library.models.PeerReview.send_model_certified_email")
     def test_certification_is_idempotent(self, notify):
         self.assertTrue(self.review.set_complete_status(self.user.member_profile))
@@ -217,15 +190,12 @@ class PeerReviewTransitionTest(BaseModelTestCase):
         )
         notify.assert_called_once()
 
-    def test_closed_reviews_reject_certification_and_status_changes(self):
+    def test_closed_reviews_reject_certification(self):
         self.review.close(self.user.member_profile)
         with self.assertRaises(ValidationError):
             self.review.set_complete_status(self.user.member_profile)
-        with self.assertRaises(ValidationError):
-            self.review.editor_change_review_status(self.user.member_profile, ReviewStatus.AWAITING_EDITOR_FEEDBACK)
 
-    def test_repeated_close_and_status_change_do_not_duplicate_events(self):
-        self.assertFalse(self.review.editor_change_review_status(self.user.member_profile, self.review.status))
+    def test_repeated_close_does_not_duplicate_events(self):
         self.assertTrue(self.review.close(self.user.member_profile))
         self.assertFalse(self.review.close(self.user.member_profile))
         self.assertEqual(self.review.event_set.count(), 1)

@@ -295,6 +295,11 @@ EMAIL_SUBJECT_PREFIX = os.getenv("EMAIL_SUBJECT_PREFIX", "[CoMSES Net]")
 
 # number of days before a peer review invitation expires
 PEER_REVIEW_INVITATION_EXPIRATION = 21
+# days an editor has to find a reviewer, a reviewer to submit feedback in each round, and an author to
+# resubmit requested revisions, before the review is shown as late
+PEER_REVIEW_REVIEWERS_DUE_DAYS = 14
+PEER_REVIEW_FEEDBACK_DUE_DAYS = 30
+PEER_REVIEW_REVISIONS_DUE_DAYS = 60
 
 # RECAPTCHA_PUBLIC_KEY = os.getenv('RECAPTCHA_PUBLIC_KEY', '')
 # RECAPTCHA_PRIVATE_KEY = os.getenv('RECAPTCHA_PRIVATE_KEY', '')

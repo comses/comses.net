@@ -7,5 +7,6 @@ export * from "./job";
 export * from "./profile";
 export * from "./releaseEditor";
 export * from "./reviewEditor";
+export * from "./reviewWorkspace";
 export * from "./ror";
 export * from "./tags";

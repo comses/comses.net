@@ -23,7 +23,6 @@ router.register(
     r"reviews/(?P<slug>[\da-f\-]+)/editor/invitations",
     views.PeerReviewInvitationViewSet,
 )
-router.register(r"reviews/(?P<slug>[\da-f\-]+)/editor/feedback", views.PeerReviewFeedbackViewSet)
 router.register(
     views.CodebaseReleaseFilesSipViewSet.get_url_matcher(),
     views.CodebaseReleaseFilesSipViewSet,
@@ -59,9 +58,40 @@ urlpatterns = [
         TemplateView.as_view(template_name="library/review/peer-review-overview.jinja"),
         name="peer-review-overview",
     ),
+    path("reviews/counts/", views.peer_review_counts, name="peer-review-counts"),
+    path(
+        "reviews/dashboard/data/",
+        views.peer_review_dashboard_data,
+        name="peer-review-dashboard-data",
+    ),
+    path(
+        "reviews/<uuid:slug>/workspace/",
+        views.peer_review_workspace,
+        name="peer-review-workspace",
+    ),
+    path(
+        "reviews/<uuid:slug>/workspace/decision/",
+        views.peer_review_workspace_decision,
+        name="peer-review-workspace-decision",
+    ),
+    path(
+        "reviews/<uuid:slug>/workspace/withdraw/",
+        views.peer_review_workspace_withdraw,
+        name="peer-review-workspace-withdraw",
+    ),
+    path(
+        "reviews/<uuid:slug>/workspace/reply/",
+        views.peer_review_workspace_reply,
+        name="peer-review-workspace-reply",
+    ),
+    path(
+        "reviews/<uuid:slug>/workspace/feedback/",
+        views.peer_review_workspace_feedback,
+        name="peer-review-workspace-feedback",
+    ),
     path(
         "reviews/dashboard/",
-        views.PeerReviewDashboardView.as_view(),
+        views.ReviewHubView.as_view(),
         name="peer-review-dashboard",
     ),
     path(
@@ -70,34 +100,22 @@ urlpatterns = [
         name="peer-reviewer-dashboard",
     ),
     path(
-        "reviews/<uuid:slug>/editor/",
-        views.PeerReviewEditorView.as_view(),
+        "reviews/<uuid:slug>/",
+        views.PeerReviewRedirectView.as_view(),
         name="peer-review-detail",
     ),
-    path(
-        "reviews/<uuid:slug>/change-closed/",
-        views.PeerReviewChangeClosedView.as_view(),
-        name="peer-review-change-closed",
-    ),
-    path(
-        "reviews/<uuid:slug>/events/",
-        views.list_review_event_log,
-        name="peer-review-event-list",
-    ),
+    # older emails link here
+    path("reviews/<uuid:slug>/editor/", views.PeerReviewRedirectView.as_view()),
+    # emailed links, which open the review in the hub
     path(
         "invitation/<uuid:slug>/",
-        views.PeerReviewInvitationUpdateView.as_view(),
+        views.PeerReviewInvitationRedirectView.as_view(),
         name="peer-review-invitation",
     ),
     path(
         "invitation/<uuid:slug>/feedback/<int:feedback_id>/edit/",
-        views.PeerReviewFeedbackUpdateView.as_view(),
+        views.PeerReviewInvitationRedirectView.as_view(),
         name="peer-review-feedback-edit",
-    ),
-    path(
-        "invitation/<uuid:slug>/feedback/<int:feedback_id>/editor/edit/",
-        views.PeerReviewEditorFeedbackUpdateView.as_view(),
-        name="peer-review-feedback-editor-edit",
     ),
     path("contributors/", views.ContributorList.as_view()),
     path("codebases/add/", views.CodebaseFormCreateView.as_view(), name="codebase-add"),

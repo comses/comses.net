@@ -10,7 +10,7 @@
 {% set profile_url = url('core:profile-detail', pk=user.id) if user.is_authenticated else signup_url %}
 
 {% macro navbar() %}
-<nav class="navbar navbar-expand-md bg-white fixed-top">
+<nav class="navbar navbar-expand-lg bg-white fixed-top">
     <div class="container-fluid d-flex justify-content-between align-items-center">
 
         <div class="d-flex align-items-center">
@@ -25,7 +25,7 @@
                 </a>
 
                 {# desktop navigation with dropdowns #}
-                <ul class="navbar-nav d-none d-md-flex">
+                <ul class="navbar-nav d-none d-lg-flex">
                     <li class="nav-item"><a class="nav-link" href="/about/">About</a></li>
                     <li class="nav-item dropdown me-2">
                         <button class="nav-dropdown-toggle" data-bs-toggle="dropdown">
@@ -84,7 +84,7 @@
                 </ul>
 
                 {# flat mobile navigation #}
-                <ul class="navbar-nav d-md-none">
+                <ul class="navbar-nav d-lg-none">
                     <li class="nav-item"><a class="nav-link" href="/about/">About</a></li>
                     <li class="nav-item"><a class="nav-link" href="/about/contact/">Contact us</a></li>
                     <li class="nav-item"><a class="nav-link" href="{{ url('library:codebase-list') }}">Model Library</a>
@@ -102,7 +102,7 @@
         </div>
 
         <div class="d-flex align-items-center">
-            <ul class="navbar-nav">
+            <ul class="navbar-nav header-actions flex-row align-items-center">
                 {# search #}
                 <li id="search-dropdown" class="mx-3 my-auto nav-item dropdown show">
                     <a id="search-button" onclick="focusSearch()" href="#" class="dropdown-toggle"
@@ -122,6 +122,13 @@
                         </form>
                     </div>
                 </li>
+                {% if user.is_authenticated %}
+                <li class="nav-item my-auto me-2">
+                    <a id="reviews-header-link" class="nav-link text-nowrap" href="{{ url('library:peer-review-dashboard') }}" aria-label="Reviews">
+                        Reviews <span data-review-count="total" class="badge rounded-pill bg-secondary" hidden></span>
+                    </a>
+                </li>
+                {% endif %}
                 {# login #}
                 {% if user.is_authenticated %}
                 <li class="nav-item dropdown">
@@ -141,12 +148,6 @@
                             <i class="fas fa-user-edit"></i>
                             Your Account
                         </a>
-                        {% if user.has_perm('library.change_peerreview') %}
-                        <a class="dropdown-item" href="{{ url('library:peer-review-dashboard') }}">
-                            <i class="fas fa-flask"></i>
-                            Manage Peer Reviews
-                        </a>
-                        {% endif %}
                         {# POST logouts, see
                         http://django-allauth.readthedocs.io/en/latest/views.html#logout-account-logout
                         #}
@@ -439,7 +440,7 @@
         </div>
     </section>
     {% endblock page %}
-    {{ footer() }}
+    {% block footer %}{{ footer() }}{% endblock %}
 </body>
 
 </html>

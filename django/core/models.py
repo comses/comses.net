@@ -466,11 +466,6 @@ class MemberProfileQuerySet(models.QuerySet):
             | models.Q(user__contributor__family_name__icontains=query)
         )
 
-    def with_peer_review_invitations(self):
-        return self.prefetch_related("user").prefetch_related(
-            "peer_review_invitation_set__review__codebase_release__codebase"
-        )
-
     def with_user(self):
         return self.select_related("user", "peer_reviewer").prefetch_related("user__groups")
 

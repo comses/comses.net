@@ -77,8 +77,6 @@ class RendererPolicyTestCase(SimpleTestCase):
 
     def test_all_application_routes_obey_renderer_policy(self):
         callbacks = list(application_api_routes())
-        # This DRF function is called by a Django view rather than routed directly.
-        callbacks.append(library_views._change_peer_review_status)
         seen_views = set()
         for callback in callbacks:
             view_class = callback.cls

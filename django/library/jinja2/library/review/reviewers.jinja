@@ -1,27 +1,7 @@
-{% extends 'base.jinja' %}
-{% from "common.jinja" import breadcrumb %}
+{% extends 'library/review/base.jinja' %}
 
-{% block introduction %}
-    <h1>Manage Peer Reviewers</h1>
-{% endblock %}
+{% block content %}<div id="reviewer-list" class="review-app"></div>{% endblock %}
 
-{% block content %}
-    {{ breadcrumb([
-        {'url': '/reviews/', 'text': 'Reviews'},
-        {'url': '/reviews/dashboard', 'text': 'Review Editor Dashboard'},
-        {'text': 'Manage Reviewers' }])
-    }}
-    <ul class="nav nav-tabs justify-content-center mb-4">
-        <li class="nav-item">
-            <a href="/reviews/dashboard" class="nav-link">Reviews</a>
-        </li>
-        <li class="nav-item">
-            <a href="/reviews/reviewers" class="nav-link active">Reviewers</a>
-        </li>
-    </ul>
-    <div id="reviewer-list"></div>
-{% endblock %}
+{% block js %}{{ vite_asset("apps/reviewer_list.ts") }}{% endblock %}
 
-{% block js %}
-    {{ vite_asset("apps/reviewer_list.ts") }}
-{% endblock %}
+{% block footer %}{% endblock %}

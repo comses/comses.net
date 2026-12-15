@@ -48,6 +48,7 @@
   font-weight: 600;
 
   .nav-link {
+    white-space: nowrap;
     color: $text-color;
     border: 1px solid transparent;
     border-radius: 0.4rem;
@@ -60,7 +61,7 @@
   }
 
   // fix some scaling issues by reducing font size of navbar earlier
-  @media (min-width: 768px) and (max-width: 879px) {
+  @media (min-width: 992px) and (max-width: 1199.98px) {
     .nav-link {
       font-size: $font-size-sm;
     }
@@ -95,7 +96,12 @@
   }
 }
 
+.navbar .header-actions .dropdown-menu {
+  position: absolute;
+}
+
 #search-dropdown {
+  position: static;
   .dropdown-toggle::after {
     display: none;
   }
@@ -108,8 +114,10 @@
 }
 
 #header-search-form {
-  left: -20rem;
-  width: 22rem;
+  top: 100%;
+  right: 0.75rem;
+  left: auto;
+  width: min(22rem, calc(100vw - 1.5rem));
 }
 
 @media (max-width: 100px) {

@@ -79,11 +79,6 @@
         <li class='nav-item'>
             <a class='nav-link' data-bs-toggle='tab' href='#publications' role='tab'>Publications</a>
         </li>
-        {% if has_change_perm %}
-            <li class='nav-item'>
-                <a class='nav-link' data-bs-toggle='tab' href='#peer-reviews' role='tab'>Model Reviews</a>
-            </li>
-        {% endif %}
     </ul>
     <div class='tab-content'>
         <div class='tab-pane active' id='bio' role='tabpanel'>
@@ -119,50 +114,6 @@
             Under development.
             </p>
         </div>
-        {% if has_change_perm %}
-            <div class='tab-pane' id='peer-reviews' role='tabpanel'>
-                {% if profile.peer_review_invitation_set.exists() %}
-                    <ul class='list-group list-group-flush'>
-                        {% for invitation in profile.peer_review_invitation_set.all() %}
-                            <li class='list-group-item'>
-                                {% if invitation.accepted is none %}
-                                    <a href='{{ invitation.get_absolute_url() }}'>
-                                    {{ invitation.review.title }}
-                                    </a>
-                                {% elif invitation.accepted %}
-                                    <a href="{{ invitation.latest_feedback.get_absolute_url() }}">
-                                    {{ invitation.review.title }}
-                                    </a>
-                                {% else %}
-                                    {{ invitation.review.title }}
-                                {% endif %}
-                                {{ format_datetime(invitation.date_created) }}
-                                <span class="float-end">
-                                    {% if invitation.accepted is none %}
-                                        <span class="badge bg-warning">Waiting for response</span>
-                                    {% elif invitation.review.is_complete %}
-                                        <span class="badge bg-gray">Review complete</span>
-                                    {% elif not invitation.accepted %}
-                                        <span class="badge bg-primary">Declined review request</span>
-                                    {% elif invitation.review.closed %}
-                                        <span class="badge bg-danger">Review closed</span>
-                                    {% else %}
-                                        {% set badge_class="bg-warning" if invitation.review.is_awaiting_reviewer_feedback else "bg-info" %}
-                                        <span class="badge {{badge_class}}">{{ invitation.review.get_status_display() }}</span>
-                                    {% endif %}
-                                </span>
-                            </li>
-                        {% endfor %}
-                    </ul>
-                {% else %}
-                    <p class='lead p-3'>
-                    You haven't been invited to review other CoMSES member's models yet. If you would like to be added
-                    to the pool of CoMSES Computational Model Library 
-                    <a href='{{url("library:peer-review-overview")}}'>Peer Reviewers</a> please visit your <a href='{{ profile.get_edit_url() }}'>profile edit page</a> and create a peer reviewer profile.
-                    </p>
-                {% endif %}
-            </div>
-        {% endif %}
     </div>
 {% endblock %}
 
