@@ -21,6 +21,7 @@ from .base import (
 )
 from ..models import (
     ProgrammingLanguage,
+    ReleaseDownloadRestriction,
     ReleaseLanguage,
     Codebase,
     CodebaseImage,
@@ -427,6 +428,25 @@ class CodebaseReleaseTest(BaseModelTestCase):
         codebase_factory = CodebaseFactory(submitter=self.submitter)
         self.codebase = codebase_factory.create()
         self.codebase_release = self.codebase.create_release(initialize=False)
+
+    def test_latest_downloadable_successor(self):
+        self.codebase_release.version_number = "3.0.0"  # newer draft
+        self.codebase_release.save()
+        now = timezone.now()
+        releases = {}
+        for version in ("1.0.0", "1.10.0", "1.9.0", "2.0.0"):
+            releases[version] = self.codebase.create_release(
+                initialize=False,
+                status=CodebaseRelease.Status.PUBLISHED,
+                version_number=version,
+                first_published_at=now,
+                last_published_on=now,
+            )
+        ReleaseDownloadRestriction.objects.create(release=releases["1.0.0"])
+        ReleaseDownloadRestriction.objects.create(release=releases["2.0.0"])
+
+        self.assertEqual(releases["1.0.0"].latest_downloadable_successor(), releases["1.10.0"])
+        self.assertIsNone(releases["2.0.0"].latest_downloadable_successor())
 
     def test_anonymous_user_perms(self):
         anonymous_user = AnonymousUser()

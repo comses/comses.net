@@ -1059,6 +1059,11 @@ class NestedCodebaseReleaseUnpublishedFilesPermission(permissions.BasePermission
         return True
 
 
+def check_release_download_allowed(release):
+    if release.is_download_restricted:
+        raise DrfPermissionDenied("Downloads are restricted for this release.")
+
+
 def build_archive_download_response(codebase_release, review_archive=False):
     """
     Returns an HttpResponse object that uses nginx to serve our codebase archive zipfiles.
@@ -1068,6 +1073,7 @@ def build_archive_download_response(codebase_release, review_archive=False):
     which is basically just review_archive.zip instead of archive.zip
     :return:
     """
+    check_release_download_allowed(codebase_release)
     fs_api = codebase_release.get_fs_api()
     response = HttpResponse()
     response["Content-Type"] = ""
@@ -1096,7 +1102,11 @@ class CodebaseReleaseShareViewSet(
 
     html_actions = ("retrieve", "download")
     namespace = "library/codebases/releases/"
-    queryset = CodebaseRelease.objects.with_platforms().with_programming_languages()
+    queryset = (
+        CodebaseRelease.objects.with_platforms()
+        .with_programming_languages()
+        .select_related("download_restriction")
+    )
     lookup_field = "share_uuid"
     serializer_class = CodebaseReleaseSerializer
     permission_classes = (permissions.AllowAny,)
@@ -1193,7 +1203,12 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
         if self.action == "list":
             return queryset.public()
         else:
-            return queryset.accessible(user=self.request.user).with_submitter().with_codebase()
+            return (
+                queryset.accessible(user=self.request.user)
+                .with_submitter()
+                .with_codebase()
+                .select_related("download_restriction")
+            )
 
     @action(detail=True, methods=["put"])
     @transaction.atomic
@@ -1275,6 +1290,8 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
             raise ValidationError(
                 "Cannot request a peer review for an imported release that has already been published. As a workaround, you can make another release on GitHub and request a peer review for that."
             )
+        if codebase_release.is_download_restricted:
+            raise ValidationError("Cannot request a peer review for a download-restricted release.")
         existing_review = PeerReview.get_codebase_latest_active_review(codebase_release.codebase)
         if existing_review:
             messages.info(
@@ -1337,6 +1354,7 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
         user = request.user if request.user.is_authenticated else None
         download_request = request.data
         codebase_release = self.get_object()
+        check_release_download_allowed(codebase_release)
         referrer = request.META.get("HTTP_REFERER", "")
         client_ip, is_routable = get_client_ip(request)
         download_request.update(

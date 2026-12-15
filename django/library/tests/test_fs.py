@@ -21,7 +21,15 @@ from library.fs import (
     CodebaseGitRepositoryApi,
 )
 from library.tests.base import CodebaseFactory, TEST_SAMPLES_DIR
-from library.models import CodebaseRelease, ImportedReleaseSyncState, License, GitRefSyncState, ProgrammingLanguage
+from library.models import (
+    CodebaseGitRemote,
+    CodebaseRelease,
+    GitRefSyncState,
+    ImportedReleaseSyncState,
+    License,
+    ProgrammingLanguage,
+    ReleaseDownloadRestriction,
+)
 
 
 import logging
@@ -242,7 +250,11 @@ class GitRepoApiTestCase(TestCase):
         api.build()
         # now publish release 1.0.0
         self.release_1.publish()
-        self.assertRaises(ValueError, api.append_releases)
+        api.append_releases()
+        self.release_1.refresh_from_db()
+        self.assertIsNone(self.release_1.git_ref_sync_state)
+        self._verify_git_repo_status(api, 1)
+        self.assertRaises(ValueError, api.append_releases, [self.release_1])
 
     def test_repo_rebuild(self):
         update_release_from_sample(self.release_1, self.release_1_dir, version_number="1.0.0")
@@ -268,6 +280,46 @@ class GitRepoApiTestCase(TestCase):
                     api.repo_dir / category,
                 )
             )
+
+    def test_repo_skips_download_restricted_releases(self):
+        update_release_from_sample(self.release_1, self.release_1_dir, version_number="1.0.0")
+        self.release_1.publish()
+        ReleaseDownloadRestriction.objects.create(release=self.release_1)
+
+        remote = CodebaseGitRemote.objects.create(
+            codebase=self.codebase,
+            owner="test-owner",
+            repo_name="test-repo",
+        )
+        self.assertFalse(GitRefSyncState.start_all_push_jobs_for_codebase(self.codebase, remote))
+        self.assertIsNone(self.codebase.main_git_ref_sync_state)
+
+        self.release_2 = self.codebase.create_release()
+        update_release_from_sample(self.release_2, self.release_2_dir, version_number="2.0.0")
+        self.release_2.publish()
+
+        self.assertEqual(list(self.codebase.releases_without_git_ref_sync_state()), [self.release_2])
+
+        api = CodebaseGitRepositoryApi(self.codebase)
+        api.build()
+
+        self.codebase.refresh_from_db()
+        self.release_1.refresh_from_db()
+        self.release_2.refresh_from_db()
+        self.assertIsNone(self.release_1.git_ref_sync_state)
+        self.assertIsNotNone(self.release_2.git_ref_sync_state)
+        self._verify_git_repo_status(api, 1)
+        self.assertEqual(self.codebase.releases_without_git_ref_sync_state(), [])
+
+        # unrestricting 1.0.0 later should not break future appends or pushes
+        self.release_1.download_restriction.delete()
+        self.release_2.git_ref_sync_state.record_push_success(self.release_2.git_ref_sync_state.built_commit_sha)
+        self.codebase.main_git_ref_sync_state.record_push_success(self.codebase.main_git_ref_sync_state.built_commit_sha)
+        self.assertEqual(self.codebase.releases_without_git_ref_sync_state(), [])
+        self.assertFalse(GitRefSyncState.start_all_push_jobs_for_codebase(self.codebase, remote))
+        api.append_releases()
+        self.release_1.refresh_from_db()
+        self.assertIsNone(self.release_1.git_ref_sync_state)
 
 
 def tearDownModule():

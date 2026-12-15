@@ -711,17 +711,26 @@ class GitRefSyncState(BaseReleaseSyncState):
 
     @classmethod
     def latest_release_ref_for_codebase(cls, codebase):
-        return (
+        states = list(
             cls.objects.filter(release__codebase=codebase)
+            .exclude(built_commit_sha="")
             .select_related("release")
-            .order_by("release__version_number")
-            .last()
         )
+        return max(states, key=lambda s: Version(s.release.version_number), default=None)
 
     @classmethod
     def releases_without_git_ref_sync_state(cls, codebase):
-        built_ids = cls.objects.filter(release__codebase=codebase).values_list("release__id", flat=True)
-        return codebase.releases.internal().public().exclude(id__in=built_ids)
+        built_ids = (
+            cls.objects.filter(release__codebase=codebase)
+            .exclude(built_commit_sha="")
+            .values_list("release__id", flat=True)
+        )
+        releases = list(codebase.releases.internal().downloadable().exclude(id__in=built_ids))
+        latest_built = cls.latest_release_ref_for_codebase(codebase)
+        if latest_built:
+            latest_version = Version(latest_built.release.version_number)
+            releases = [r for r in releases if Version(r.version_number) > latest_version]
+        return releases
 
     @classmethod
     def for_release(cls, release):
@@ -781,6 +790,18 @@ class GitRefSyncState(BaseReleaseSyncState):
     @classmethod
     def start_all_push_jobs_for_codebase(cls, codebase, remote) -> bool:
         """set remotes and mark pushable refs (main + releases) as RUNNING"""
+        releases = codebase.mirrorable_releases()
+        latest_built = cls.latest_release_ref_for_codebase(codebase)
+        if latest_built:
+            latest_version = Version(latest_built.release.version_number)
+            releases = [
+                r
+                for r in releases
+                if (getattr(r, "git_ref_sync_state", None) and r.git_ref_sync_state.built_commit_sha)
+                or Version(r.version_number) > latest_version
+            ]
+        if not releases:
+            return False
         started = False
         # start main branch job if needed
         main_state = codebase.get_or_create_main_git_ref_sync_state()
@@ -789,7 +810,6 @@ class GitRefSyncState(BaseReleaseSyncState):
             main_state.mark_running()
             started = True
         # start release jobs that can be pushed
-        releases = codebase.ordered_releases_list(internal_only=True, asc=True)
         for release in releases:
             state = release.get_or_create_git_ref_sync_state()
             state.set_remote(remote)
@@ -1313,6 +1333,9 @@ class Codebase(index.Indexed, ModeratedContent, ClusterableModel):
         releases_list.sort(key=lambda r: Version(r.version_number), reverse=not asc)
         return releases_list
 
+    def mirrorable_releases(self):
+        return self.ordered_releases_list(internal_only=True, download_restriction__isnull=True)
+
     @classmethod
     def get_list_url(cls):
         return reverse("library:codebase-list")
@@ -1630,6 +1653,21 @@ class CodebaseReleaseQuerySet(models.QuerySet):
     def public(self, **kwargs):
         return self.filter(status=CodebaseRelease.Status.PUBLISHED, **kwargs)
 
+    def downloadable(self, **kwargs):
+        return self.public(download_restriction__isnull=True, **kwargs)
+
+    def matching_reference(self, term):
+        term = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", term.strip(), flags=re.IGNORECASE)
+        if not term:
+            return self.none()
+        return self.filter(
+            Q(doi__icontains=term)
+            | Q(identifier__icontains=term)
+            | Q(codebase__doi__icontains=term)
+            | Q(codebase__identifier__icontains=term)
+            | Q(codebase__title__icontains=term)
+        )
+
     def accessible(self, user):
         return get_viewable_objects_for_user(user, queryset=self)
 
@@ -1881,6 +1919,17 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             },
         )
 
+    def latest_downloadable_successor(self):
+        eligible = CodebaseRelease.objects.downloadable(codebase_id=self.codebase_id)
+        versions = eligible.order_by().values_list("pk", "version_number")
+        latest = max(versions, key=lambda row: Version(row[1]), default=None)
+        if latest is None:
+            return None
+        release_id, version_number = latest
+        if Version(version_number) <= Version(self.version_number):
+            return None
+        return eligible.select_related("codebase").filter(pk=release_id).first()
+
     def get_notify_reviewers_of_changes_url(self):
         return reverse(
             "library:codebaserelease-notify-reviewers-of-changes",
@@ -1993,6 +2042,10 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         )
 
     @property
+    def is_download_restricted(self):
+        return hasattr(self, "download_restriction")
+
+    @property
     def is_peer_review_requestable(self):
         """
         Returns true if this release is
@@ -2000,12 +2053,14 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         2. has not already been peer reviewed
         3. a related PeerReview does not exist
         4. is not an imported, published release
+        5. is not download-restricted
         """
         return (
             self.is_publishable
             and not self.peer_reviewed
             and self.get_review() is None
             and not (self.is_imported and self.is_published)
+            and not self.is_download_restricted
         )
 
     @property
@@ -2396,6 +2451,24 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
 
     class Meta:
         unique_together = ("codebase", "version_number")
+
+
+class ReleaseDownloadRestriction(models.Model):
+    release = models.OneToOneField(
+        CodebaseRelease,
+        related_name="download_restriction",
+        on_delete=models.CASCADE,
+        limit_choices_to={"status": CodebaseRelease.Status.PUBLISHED},
+    )
+    reason = models.CharField(
+        "public reason",
+        max_length=500,
+        blank=True,
+        help_text="Optional. Shown on the release page in place of the download.",
+    )
+
+    def __str__(self):
+        return self.release.title
 
 
 class ReleaseContributorQuerySet(models.QuerySet):
