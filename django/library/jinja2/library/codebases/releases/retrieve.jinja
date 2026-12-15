@@ -89,13 +89,13 @@
     <div id="content">
         {{ alert_if_spam(codebase.is_marked_spam) }}
         {% if release.live %}
-            {% if not restriction and not release.is_latest_version %}
-                {% with latest_version=codebase.latest_version %}
-                    <div class="alert alert-warning mt-2">This release is out-of-date. The latest version is
-                        <a href='{{ latest_version.get_absolute_url() }}'>{{ latest_version.version_number }}</a>
+            {% with successor=release.latest_downloadable_successor() %}
+                {% if successor %}
+                    <div class="alert alert-warning mt-2">
+                        Latest version: <a href="{{ successor.get_absolute_url() }}">{{ successor.version_number }}</a>
                     </div>
-                {% endwith %}
-            {% endif %}
+                {% endif %}
+            {% endwith %}
         {% elif release.is_under_review %}
             <div class="alert {{ 'bg-gray' if release.is_review_closed else 'alert-danger' }} mt-2 d-flex align-items-center gap-3">
                 <span class="flex-grow-1">
@@ -298,13 +298,6 @@
             {% else %}
                 <p class="mt-2 mb-0">The files for version {{ release.version_number }} are unavailable for download.</p>
             {% endif %}
-            {% with successor=release.latest_downloadable_successor() %}
-                {% if successor %}
-                    <p class="mt-2 mb-0">
-                        A later version, <a class="alert-link text-decoration-underline" href="{{ successor.get_absolute_url() }}">{{ successor.version_number }}</a>, is available to download.
-                    </p>
-                {% endif %}
-            {% endwith %}
         </section>
     {% elif release.live %}
         {% if invite %}

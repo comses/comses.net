@@ -1041,6 +1041,13 @@ class ReleaseDownloadRestrictionTestCase(TestCase):
         restriction = ReleaseDownloadRestriction.objects.get(release=release)
         self.client.logout()
 
+        landing = self.client.get(self.codebase.get_absolute_url(), follow=True, HTTP_ACCEPT="text/html")
+        self.assertRedirects(landing, release.get_absolute_url())
+        self.assertContains(landing, "Dataset rights are under review.")
+        self.assertContains(landing, release.doi)
+        self.assertContains(landing, "name='citation_title'")
+        self.assertNotContains(landing, 'data-cy="release-version"')
+
         for accept in ("text/html", "application/json"):
             response = self.client.get(release.get_download_url(), HTTP_ACCEPT=accept)
             self.assertEqual(response.status_code, 403)

@@ -1920,10 +1920,15 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         )
 
     def latest_downloadable_successor(self):
-        releases = self.codebase.ordered_releases_list(asc=False, download_restriction__isnull=True)
-        if releases and Version(releases[0].version_number) > Version(self.version_number):
-            return releases[0]
-        return None
+        eligible = CodebaseRelease.objects.downloadable(codebase_id=self.codebase_id)
+        versions = eligible.order_by().values_list("pk", "version_number")
+        latest = max(versions, key=lambda row: Version(row[1]), default=None)
+        if latest is None:
+            return None
+        release_id, version_number = latest
+        if Version(version_number) <= Version(self.version_number):
+            return None
+        return eligible.select_related("codebase").filter(pk=release_id).first()
 
     def get_notify_reviewers_of_changes_url(self):
         return reverse(
