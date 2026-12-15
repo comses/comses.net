@@ -5,6 +5,7 @@
 {% set open_code_badge_png_url = request.build_absolute_uri(static("images/icons/open-code-badge.png")) %}
 {% set open_code_badge_svg_url = request.build_absolute_uri(static("images/icons/open-code-badge.svg")) %}
 {% set codebase = release.codebase %}
+{% set restriction = release.download_restriction|default(none) %}
 
 {%- block title -%}{{ codebase.title }}{% endblock %}
 
@@ -88,7 +89,7 @@
     <div id="content">
         {{ alert_if_spam(codebase.is_marked_spam) }}
         {% if release.live %}
-            {% if not release.is_latest_version %}
+            {% if not restriction and not release.is_latest_version %}
                 {% with latest_version=codebase.latest_version %}
                     <div class="alert alert-warning mt-2">This release is out-of-date. The latest version is
                         <a href='{{ latest_version.get_absolute_url() }}'>{{ latest_version.version_number }}</a>
@@ -287,7 +288,25 @@
     {% if review %}
         {% set invite = review.get_invite(request.user.member_profile) if not request.user.is_anonymous else None %}
     {% endif %}
-    {% if release.live %}
+    {% if restriction %}
+        <section class="alert alert-warning my-1" aria-labelledby="download-restriction-heading">
+            <h2 id="download-restriction-heading" class="h5 mb-0">
+                <i class="fas fa-lock" aria-hidden="true"></i> Download restricted
+            </h2>
+            {% if restriction.reason %}
+                <p class="mt-2 mb-0 text-break">{{ restriction.reason }}</p>
+            {% else %}
+                <p class="mt-2 mb-0">The files for version {{ release.version_number }} are unavailable for download.</p>
+            {% endif %}
+            {% with successor=release.latest_downloadable_successor() %}
+                {% if successor %}
+                    <p class="mt-2 mb-0">
+                        A later version, <a class="alert-link text-decoration-underline" href="{{ successor.get_absolute_url() }}">{{ successor.version_number }} is available to download</a>.
+                    </p>
+                {% endif %}
+            {% endwith %}
+        </section>
+    {% elif release.live %}
         {% if invite %}
             {# direct release download #}
             <a id="releaseDownload" data-cy="release-version" class='btn btn-primary my-1 w-100' data-name="download" rel='nofollow' href="{{ release.get_download_url() }}">
@@ -633,7 +652,7 @@
     </script>
     {% endscript %}
     {{ vite_asset("apps/review_reminders.ts") }}
-    {{ vite_asset("apps/release_download.ts") }}
+    {% if not restriction %}{{ vite_asset("apps/release_download.ts") }}{% endif %}
     {% if has_change_perm %}
         {{ vite_asset("apps/release_regenerate_share_uuid.ts") }}
     {% endif %}

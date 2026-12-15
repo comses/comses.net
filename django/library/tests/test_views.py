@@ -7,6 +7,7 @@ from time import monotonic, sleep
 from unittest.mock import patch
 
 from django.conf import settings
+from django.contrib.auth.models import Permission
 from django.db import connection, connections
 from django.http import HttpResponse
 from django.test import TestCase, TransactionTestCase, RequestFactory
@@ -28,6 +29,7 @@ from library.forms import PeerReviewerFeedbackEditorForm, PeerReviewerFeedbackRe
 from library.models import (
     ProgrammingLanguage,
     ReleaseLanguage,
+    ReleaseDownloadRestriction,
     Codebase,
     CodebaseRelease,
     License,
@@ -990,6 +992,79 @@ class CodebaseReleaseRenderPageTestCase(TestCase):
                 response = self.client.get(url, HTTP_ACCEPT="text/html")
                 self.assertEqual(response.status_code, 200)
                 self.assertEqual(response["X-Accel-Redirect"], "/library/internal/archive.zip")
+
+
+class ReleaseDownloadRestrictionTestCase(TestCase):
+    def setUp(self):
+        self.users = UserFactory()
+        self.submitter = self.users.create()
+        self.codebase = CodebaseFactory(self.submitter).create(title="Watershed Simulation", identifier="streamflow")
+        self.release = ReleaseSetup.setUpPublishableDraftRelease(self.codebase)
+        self.release.doi = f"{settings.DATACITE_PREFIX}/example"
+        self.release.publish()
+
+    def test_admin_can_find_available_published_release_by_reference(self):
+        url = reverse("release_restriction_search")
+        self.client.force_login(self.submitter)
+        self.submitter.user_permissions.add(Permission.objects.get(codename="access_admin"))
+        response = self.client.get(url, {"term": self.release.doi}, HTTP_X_REQUESTED_WITH="XMLHttpRequest")
+        self.assertEqual(response.status_code, 403)
+
+        self.client.force_login(self.users.create(is_superuser=True, is_staff=True))
+        self.codebase.create_release(initialize=False, version_number="3.0.0")
+        for term in ("simulation", "streamflow", self.release.doi, f"https://doi.org/{self.release.doi}"):
+            with self.subTest(term=term):
+                results = self.client.get(url, {"term": term}).json()["results"]
+                self.assertEqual([item["id"] for item in results], [self.release.pk])
+        ReleaseDownloadRestriction.objects.create(release=self.release)
+        self.assertEqual(self.client.get(url, {"term": self.release.doi}).json()["results"], [])
+
+    def test_admin_can_restrict_and_restore_the_same_archive(self):
+        release = self.release
+        release.refresh_from_db()
+        original = CodebaseRelease.objects.filter(pk=release.pk).values().get()
+        archive = release.get_fs_api().archivepath
+        contents = archive.read_bytes()
+        modified = archive.stat().st_mtime_ns
+        create_url = reverse("library_releasedownloadrestriction_modeladmin_create")
+        index_url = reverse("library_releasedownloadrestriction_modeladmin_index")
+        data = {"release": release.pk, "reason": "Dataset rights are under review."}
+
+        self.submitter.user_permissions.add(Permission.objects.get(codename="access_admin"))
+        self.client.force_login(self.submitter)
+        self.client.post(create_url, data)
+        self.assertFalse(ReleaseDownloadRestriction.objects.exists())
+
+        admin = self.users.create(is_superuser=True, is_staff=True)
+        self.client.force_login(admin)
+        self.assertRedirects(self.client.post(create_url, data), index_url, fetch_redirect_response=False)
+        restriction = ReleaseDownloadRestriction.objects.get(release=release)
+        self.client.logout()
+
+        for accept in ("text/html", "application/json"):
+            response = self.client.get(release.get_download_url(), HTTP_ACCEPT=accept)
+            self.assertEqual(response.status_code, 403)
+            self.assertNotIn("X-Accel-Redirect", response)
+        survey_url = reverse(
+            "library:codebaserelease-request-download", args=[self.codebase.identifier, release.version_number]
+        )
+        survey = {"industry": "university", "reason": "research", "affiliation": None, "saveToProfile": False}
+        response = self.client.post(survey_url, survey, content_type="application/json")
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(release.downloads.exists())
+        self.assertEqual(self.client.get(release.get_review_download_url()).status_code, 404)
+
+        self.client.force_login(admin)
+        delete_url = reverse("library_releasedownloadrestriction_modeladmin_delete", args=[restriction.pk])
+        self.assertRedirects(self.client.post(delete_url), index_url, fetch_redirect_response=False)
+        self.client.logout()
+        response = self.client.post(survey_url, survey, content_type="application/json")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(release.downloads.count(), 1)
+        self.assertIn("X-Accel-Redirect", self.client.get(release.get_download_url()))
+        self.assertEqual(CodebaseRelease.objects.filter(pk=release.pk).values().get(), original)
+        self.assertEqual(archive.stat().st_mtime_ns, modified)
+        self.assertEqual(archive.read_bytes(), contents)
 
 
 class CodebaseSearchTestCase(TestCase):

@@ -1059,6 +1059,11 @@ class NestedCodebaseReleaseUnpublishedFilesPermission(permissions.BasePermission
         return True
 
 
+def check_release_download_allowed(release):
+    if hasattr(release, "download_restriction"):
+        raise DrfPermissionDenied("Downloads are restricted for this release.")
+
+
 def build_archive_download_response(codebase_release, review_archive=False):
     """
     Returns an HttpResponse object that uses nginx to serve our codebase archive zipfiles.
@@ -1068,6 +1073,7 @@ def build_archive_download_response(codebase_release, review_archive=False):
     which is basically just review_archive.zip instead of archive.zip
     :return:
     """
+    check_release_download_allowed(codebase_release)
     fs_api = codebase_release.get_fs_api()
     response = HttpResponse()
     response["Content-Type"] = ""
@@ -1337,6 +1343,7 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
         user = request.user if request.user.is_authenticated else None
         download_request = request.data
         codebase_release = self.get_object()
+        check_release_download_allowed(codebase_release)
         referrer = request.META.get("HTTP_REFERER", "")
         client_ip, is_routable = get_client_ip(request)
         download_request.update(

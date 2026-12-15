@@ -1630,6 +1630,18 @@ class CodebaseReleaseQuerySet(models.QuerySet):
     def public(self, **kwargs):
         return self.filter(status=CodebaseRelease.Status.PUBLISHED, **kwargs)
 
+    def matching_reference(self, term):
+        term = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", term.strip(), flags=re.IGNORECASE)
+        if not term:
+            return self.none()
+        return self.filter(
+            Q(doi__icontains=term)
+            | Q(identifier__icontains=term)
+            | Q(codebase__doi__icontains=term)
+            | Q(codebase__identifier__icontains=term)
+            | Q(codebase__title__icontains=term)
+        )
+
     def accessible(self, user):
         return get_viewable_objects_for_user(user, queryset=self)
 
@@ -1880,6 +1892,12 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
                 "version_number": self.version_number,
             },
         )
+
+    def latest_downloadable_successor(self):
+        releases = self.codebase.ordered_releases_list(asc=False, download_restriction__isnull=True)
+        if releases and Version(releases[0].version_number) > Version(self.version_number):
+            return releases[0]
+        return None
 
     def get_notify_reviewers_of_changes_url(self):
         return reverse(
@@ -2396,6 +2414,24 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
 
     class Meta:
         unique_together = ("codebase", "version_number")
+
+
+class ReleaseDownloadRestriction(models.Model):
+    release = models.OneToOneField(
+        CodebaseRelease,
+        related_name="download_restriction",
+        on_delete=models.CASCADE,
+        limit_choices_to={"status": CodebaseRelease.Status.PUBLISHED},
+    )
+    reason = models.CharField(
+        "public reason",
+        max_length=500,
+        blank=True,
+        help_text="Optional. Shown on the release page in place of the download.",
+    )
+
+    def __str__(self):
+        return self.release.title
 
 
 class ReleaseContributorQuerySet(models.QuerySet):
