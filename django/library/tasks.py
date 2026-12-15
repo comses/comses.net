@@ -114,7 +114,7 @@ def push_all_releases_to_github(codebase_id: int, remote_id: int):
             logger.exception("Failed to push main: %s", e)
 
     # iterate releases in ascending semver order
-    releases = codebase.ordered_releases_list(internal_only=True, asc=True)
+    releases = codebase.mirrorable_releases()
     for release in releases:
         state = release.get_or_create_git_ref_sync_state()
         # skip if job not started

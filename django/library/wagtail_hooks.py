@@ -54,7 +54,7 @@ def search_releases(request):
     releases = CodebaseRelease.objects.none()
     if form.is_valid():
         releases = (
-            CodebaseRelease.objects.public(download_restriction__isnull=True)
+            CodebaseRelease.objects.downloadable()
             .matching_reference(form.cleaned_data["term"])
             .select_related("codebase")
             .only("codebase__title", "codebase__identifier", "version_number", "doi")

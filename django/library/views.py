@@ -1060,7 +1060,7 @@ class NestedCodebaseReleaseUnpublishedFilesPermission(permissions.BasePermission
 
 
 def check_release_download_allowed(release):
-    if hasattr(release, "download_restriction"):
+    if release.is_download_restricted:
         raise DrfPermissionDenied("Downloads are restricted for this release.")
 
 
@@ -1102,7 +1102,11 @@ class CodebaseReleaseShareViewSet(
 
     html_actions = ("retrieve", "download")
     namespace = "library/codebases/releases/"
-    queryset = CodebaseRelease.objects.with_platforms().with_programming_languages()
+    queryset = (
+        CodebaseRelease.objects.with_platforms()
+        .with_programming_languages()
+        .select_related("download_restriction")
+    )
     lookup_field = "share_uuid"
     serializer_class = CodebaseReleaseSerializer
     permission_classes = (permissions.AllowAny,)
@@ -1199,7 +1203,12 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
         if self.action == "list":
             return queryset.public()
         else:
-            return queryset.accessible(user=self.request.user).with_submitter().with_codebase()
+            return (
+                queryset.accessible(user=self.request.user)
+                .with_submitter()
+                .with_codebase()
+                .select_related("download_restriction")
+            )
 
     @action(detail=True, methods=["put"])
     @transaction.atomic
@@ -1281,6 +1290,8 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
             raise ValidationError(
                 "Cannot request a peer review for an imported release that has already been published. As a workaround, you can make another release on GitHub and request a peer review for that."
             )
+        if codebase_release.is_download_restricted:
+            raise ValidationError("Cannot request a peer review for a download-restricted release.")
         existing_review = PeerReview.get_codebase_latest_active_review(codebase_release.codebase)
         if existing_review:
             messages.info(

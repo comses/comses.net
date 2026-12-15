@@ -301,7 +301,7 @@
             {% with successor=release.latest_downloadable_successor() %}
                 {% if successor %}
                     <p class="mt-2 mb-0">
-                        A later version, <a class="alert-link text-decoration-underline" href="{{ successor.get_absolute_url() }}">{{ successor.version_number }} is available to download</a>.
+                        A later version, <a class="alert-link text-decoration-underline" href="{{ successor.get_absolute_url() }}">{{ successor.version_number }}</a>, is available to download.
                     </p>
                 {% endif %}
             {% endwith %}
