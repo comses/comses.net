@@ -6,11 +6,16 @@ ARG BASE_IMAGE=phusion/baseimage:noble-1.0.2
 FROM ${BASE_IMAGE} AS base
 
 ARG UBUNTU_MIRROR
+ARG UBUNTU_APT_HTTPS=false
 ENV VIRTUAL_ENV=/home/comses/virtualenvs/comses.venv
 # FIXME: this gets overridden by values in .env
 ENV PATH=/usr/lib/postgresql/16/bin:${VIRTUAL_ENV}/bin:$PATH
 
-RUN rm -f /etc/apt/apt.conf.d/docker-clean; echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+RUN if [ "$UBUNTU_APT_HTTPS" = true ]; then \
+        sed -i -E 's@http://((archive|security)\.ubuntu\.com/ubuntu)@https://\1@g' /etc/apt/sources.list; \
+    fi \
+    && rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
 
 FROM base AS builder
 

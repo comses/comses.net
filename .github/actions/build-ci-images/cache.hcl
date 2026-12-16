@@ -5,11 +5,12 @@ variable "CI_EXPORT_BUILD_CACHE" {
 }
 
 target "server" {
-  cache-from = ["type=gha,scope=comses-ci-server-v1"]
-  cache-to   = CI_EXPORT_BUILD_CACHE ? ["type=gha,scope=comses-ci-server-v1,mode=max,ignore-error=true,timeout=3m"] : []
+  args = { UBUNTU_APT_HTTPS = "true" }
+  cache-from = ["type=gha,scope=comses-ci-server-v2"]
+  cache-to   = CI_EXPORT_BUILD_CACHE ? ["type=gha,scope=comses-ci-server-v2,mode=max,ignore-error=true,timeout=3m"] : []
 }
 
 target "vite" {
-  cache-from = ["type=gha,scope=comses-ci-vite-v1"]
-  cache-to   = CI_EXPORT_BUILD_CACHE ? ["type=gha,scope=comses-ci-vite-v1,mode=max,ignore-error=true,timeout=3m"] : []
+  cache-from = ["type=gha,scope=comses-ci-vite-v2"]
+  cache-to   = CI_EXPORT_BUILD_CACHE ? ["type=gha,scope=comses-ci-vite-v2,mode=max,ignore-error=true,timeout=3m"] : []
 }
