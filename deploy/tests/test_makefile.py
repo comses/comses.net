@@ -189,6 +189,23 @@ class MakefileContractTests(unittest.TestCase):
                         "application recreated retired Borg push secrets",
                     )
 
+    def test_prebuilt_ci_targets_start_services_without_rebuilding(self):
+        (self.shared / "e2e/backups/repo").mkdir(parents=True)
+        expected_commands = {
+            "test-prebuilt": "run",
+            "e2e-prebuilt": "up",
+        }
+        for target, command in expected_commands.items():
+            with self.subTest(target=target):
+                _, records = self.run_make(target, "test")
+                invocations = [record["args"] for record in records if "args" in record]
+                self.assertFalse(any("build" in args for args in invocations))
+                runtime = next(args for args in invocations if command in args)
+                self.assertIn("docker-compose.yml", runtime)
+                if target == "e2e-prebuilt":
+                    self.assertIn("e2e.yml", runtime)
+                    self.assertIn("--no-build", runtime)
+
     def test_deploy_pins_configuration_despite_discovery_overrides(self):
         (self.project / "docker-compose.override.yml").write_text(
             "services: {db: {image: unvalidated}}\n"
