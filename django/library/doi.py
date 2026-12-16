@@ -637,7 +637,7 @@ class DataCiteApi:
                     invalid_releases.append(
                         (
                             release,
-                            mint_codebase_doi_log.http_status,
+                            update_next_release_doi_log.http_status,
                             f"Unable to update next release id {next_release.pk} metadata {update_next_release_doi_log.message}",
                         )
                     )

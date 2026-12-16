@@ -1,3 +1,4 @@
+import csv
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir
 from tempfile import TemporaryDirectory
@@ -139,6 +140,47 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
         self.assertFalse(self.release.datacite_logs.exists())
         self.assertEqual(parent.datacite_logs.count(), 1)
         self.registry.public_doi.assert_called_once()
+
+    def test_batch_reports_failed_sibling_updates_and_continues(self):
+        factory = CodebaseFactory(self.release.submitter)
+        other = factory.create_published_release(factory.create())
+        other.peer_reviewed = True
+        other.save(update_fields=["peer_reviewed"], rebuild_metadata=False)
+
+        siblings = {}
+        for release in (self.release, other):
+            parent = release.codebase
+            parent.doi = f"{settings.DATACITE_PREFIX}/parent-{parent.pk}"
+            parent.save()
+            siblings[release] = parent.create_release(
+                initialize=False,
+                version_number="2.0.0",
+                status=CodebaseRelease.Status.PUBLISHED,
+                doi=f"{settings.DATACITE_PREFIX}/sibling-{release.pk}",
+                first_published_at=timezone.now(),
+                last_published_on=timezone.now(),
+            )
+
+        def update(doi, payload):
+            if any(sibling.doi == doi for sibling in siblings.values()):
+                raise DataCiteNotFoundError("Sibling metadata unavailable")
+
+        self.registry.put_doi.side_effect = update
+        self.registry.public_doi.side_effect = lambda payload, url, doi: doi
+        with TemporaryDirectory() as tmp, chdir(tmp):
+            self.api.mint_pending_dois()
+            with open("mint_pending_dois__invalid_pending_releases.csv", newline="") as report:
+                rows = list(csv.DictReader(report))
+
+        self.assertCountEqual([row["release_id"] for row in rows], [str(release.pk) for release in siblings])
+        rows_by_release = {row["release_id"]: row for row in rows}
+        for release, sibling in siblings.items():
+            row = rows_by_release[str(release.pk)]
+            self.assertEqual(row["status_code"], "404")
+            self.assertIn(f"next release id {sibling.pk} ", row["message"])
+            self.assertIn("Sibling metadata unavailable", row["message"])
+            release.refresh_from_db()
+            self.assertTrue(release.doi)
 
     def test_timeout_after_remote_success_reconciles_claim(self):
         remote = {}
