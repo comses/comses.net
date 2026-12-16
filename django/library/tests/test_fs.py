@@ -1,6 +1,7 @@
 from pathlib import Path
 from unittest.mock import PropertyMock, patch
 from zipfile import ZipFile
+import bagit
 import yaml
 from codemeticulous.cff.models import CitationFileFormat
 from git import Repo
@@ -146,6 +147,9 @@ class GitRepoApiTestCase(TestCase):
         self.assertTrue((api.repo_dir / "CITATION.cff").exists())
         self.assertTrue((api.repo_dir / "LICENSE").exists())
 
+    def _mirror_files(self, api):
+        return {path.relative_to(api.repo_dir): path.read_bytes() for path in api.repo_dir.rglob("*") if path.is_file()}
+
     def test_publish_generates_valid_citation_cff(self):
         update_release_from_sample(self.release_1, self.release_1_dir, version_number="1.0.0")
         self.assertFalse(self.release_1.codemeta_snapshot.get("author"))
@@ -280,6 +284,70 @@ class GitRepoApiTestCase(TestCase):
                     api.repo_dir / category,
                 )
             )
+
+    def test_invalid_aip_leaves_existing_mirror_untouched(self):
+        update_release_from_sample(self.release_1, self.release_1_dir, version_number="1.0.0")
+        self.release_1.publish()
+        api = CodebaseGitRepositoryApi(self.codebase)
+        api.build()
+        (api.repo_dir / "local.txt").write_text("Local work")
+        before = self._mirror_files(api)
+        self.release_1.refresh_from_db()
+        state = self.release_1.git_ref_sync_state
+        commit_sha = state.built_commit_sha
+        source = self.release_1.get_fs_api().aip_contents_dir / "code/model.py"
+        source.write_bytes(b"X" * source.stat().st_size)
+
+        for operation in (api.build, lambda: api.update_release_branch(self.release_1)):
+            with self.assertRaisesRegex(bagit.BagValidationError, "code/model.py"):
+                operation()
+            self.assertEqual(self._mirror_files(api), before)
+            state.refresh_from_db()
+            self.assertEqual(state.built_commit_sha, commit_sha)
+
+    def test_append_validates_entire_batch_before_modifying_mirror(self):
+        update_release_from_sample(self.release_1, self.release_1_dir, version_number="1.0.0")
+        self.release_1.publish()
+        api = CodebaseGitRepositoryApi(self.codebase)
+        api.build()
+        before = self._mirror_files(api)
+        second = update_release_from_sample(self.codebase.create_release(), self.release_2_dir, "2.0.0")
+        second.publish()
+        third = update_release_from_sample(self.codebase.create_release(), self.release_2_dir, "3.0.0")
+        third.publish()
+        source = third.get_fs_api().aip_contents_dir / "code/model.py"
+        source.write_bytes(b"X" * source.stat().st_size)
+
+        with self.assertRaisesRegex(bagit.BagValidationError, "code/model.py"):
+            api.append_releases()
+
+        self.assertEqual(self._mirror_files(api), before)
+        second.refresh_from_db()
+        third.refresh_from_db()
+        self.assertIsNone(second.git_ref_sync_state)
+        self.assertIsNone(third.git_ref_sync_state)
+
+    def test_repo_build_copies_verified_payload_and_readme(self):
+        update_release_from_sample(self.release_1, self.release_1_dir, version_number="1.0.0")
+        self.release_1.publish()
+        aip = self.release_1.get_fs_api().aip_contents_dir
+        source = aip / "code/model.py"
+        readme = aip / "docs/README.txt"
+        original_code = source.read_bytes()
+        original_readme = readme.read_bytes()
+        api = CodebaseGitRepositoryApi(self.codebase)
+        clear_existing_files = api.clear_existing_files
+
+        def change_live_aip():
+            source.write_bytes(b"Changed after verification")
+            readme.write_bytes(b"Changed after verification")
+            clear_existing_files()
+
+        with patch.object(api, "clear_existing_files", side_effect=change_live_aip):
+            api.build()
+
+        self.assertEqual((api.repo_dir / "code/model.py").read_bytes(), original_code)
+        self.assertEqual((api.repo_dir / "README.txt").read_bytes(), original_readme)
 
     def test_repo_skips_download_restricted_releases(self):
         update_release_from_sample(self.release_1, self.release_1_dir, version_number="1.0.0")

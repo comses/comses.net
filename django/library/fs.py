@@ -1241,39 +1241,47 @@ class CodebaseGitRepositoryApi:
                     r=True,
                 )
 
-    def add_release_files(self, release):
-        """
-        copy over submission package files for a release to the working tree of the git repo
-        starting from a clean directory by removing all files except .git/
-        """
-        release_fs_api: CodebaseReleaseFsApi = release.get_fs_api()
-        if not release_fs_api.aip_contents_dir.is_dir():
-            raise FileNotFoundError(release_fs_api.aip_contents_dir)
-        aip_storage = release_fs_api.get_aip_storage()
-        self.clear_existing_files()
-        # copy over files from the published archive storage and add to the index
-        # FIXME: consider moving this copy all operation to the CodebaseReleaseStorage class
-        for file in aip_storage.list(absolute=True):
-            rel_path = file.relative_to(aip_storage.location)
-            dest_path = self.repo_dir / rel_path
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(file, dest_path)
-            self.repo.index.add([str(rel_path)])
+    @staticmethod
+    @contextmanager
+    def _verified_release_payloads(releases):
+        """Stage and verify the whole batch before any mirror changes."""
+        with ExitStack() as staging:
+            payloads = {}
+            for release in releases:
+                api = release.get_fs_api()
+                if not api.aip_contents_dir.is_dir():
+                    raise FileNotFoundError(api.aip_contents_dir)
+                snapshot = Path(staging.enter_context(TemporaryDirectory(dir=api.rootdir))) / "aip"
+                # Validate the private copy so an AIP replacement cannot change the
+                # bytes read by Git after verification.
+                shutil.copytree(api.aip_dir, snapshot)
+                bagit.Bag(str(snapshot)).validate()
+                payloads[release.pk] = snapshot / "data"
+            yield payloads
 
-    def add_readme(self, release):
+    def add_release_files(self, contents_dir: Path):
+        """Replace the working tree with verified release files and stage them in Git."""
+        self.clear_existing_files()
+        for file in contents_dir.rglob("*"):
+            if file.is_file():
+                rel_path = file.relative_to(contents_dir)
+                dest_path = self.repo_dir / rel_path
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(file, dest_path)
+                self.repo.index.add([str(rel_path)])
+
+    def add_readme(self, contents_dir: Path):
         """
         add a readme file to the repository root. If one already exists somewhere, move it.
         Otherwise, generate one from a template
         """
-        release_fs_api: CodebaseReleaseFsApi = release.get_fs_api()
-        aip_storage = release_fs_api.get_aip_storage()
         readme_pattern = re.compile(
             r"(?i)^readme(?:\.(?:markdown|mdown|mkdn|md|textile|rdoc|org|creole|mediawiki|wiki|rst|asciidoc|adoc|asc|pod|txt))?$"
         )
-        for file in aip_storage.list(absolute=True):
+        for file in contents_dir.rglob("*"):
             # check for an existing readme and duplicate it to the repo root
             # for github to recognize. Otherwise, we'll generate one later
-            if readme_pattern.match(file.name):
+            if file.is_file() and readme_pattern.match(file.name):
                 shutil.copy(file, self.repo_dir / file.name)
                 self.repo.index.add([file.name])
                 return
@@ -1321,12 +1329,12 @@ class CodebaseGitRepositoryApi:
         self.repo.create_head(release_branch_name, commit)
         return release_branch_name
 
-    def build_release_refs(self, release):
+    def build_release_refs(self, release, contents_dir: Path):
         """
         commit the release, create a branch/tag, and create the git ref sync state
         """
-        self.add_release_files(release)
-        self.add_readme(release)
+        self.add_release_files(contents_dir)
+        self.add_readme(contents_dir)
         commit, tag_name = self.commit_release(release)
         branch_name = self.create_release_branch(release, commit)
         # create git ref sync state for the release
@@ -1347,19 +1355,21 @@ class CodebaseGitRepositoryApi:
 
         returns None if no changes were made, otherwise returns the updated repo
         """
-        self.initialize(should_exist=True)
-        release_branch_name = self.get_release_branch_name(release)
-        # determine whether this is the latest release (i.e. points to the
-        # same thing as main) and should merge back into main
-        release_branch = self.repo.heads[release_branch_name]
-        main_branch = self.repo.heads[self.DEFAULT_BRANCH_NAME]
-        merge_into_main = (main_branch.commit == release_branch.commit) and (
-            main_branch.commit == self.repo.head.commit
-        )
+        with self._verified_release_payloads([release]) as payloads:
+            self.initialize(should_exist=True)
+            release_branch_name = self.get_release_branch_name(release)
+            # determine whether this is the latest release (i.e. points to the
+            # same thing as main) and should merge back into main
+            release_branch = self.repo.heads[release_branch_name]
+            main_branch = self.repo.heads[self.DEFAULT_BRANCH_NAME]
+            merge_into_main = (main_branch.commit == release_branch.commit) and (
+                main_branch.commit == self.repo.head.commit
+            )
 
-        self.repo.git.checkout(release_branch_name)
-        self.add_release_files(release)
-        self.add_readme(release)
+            self.repo.git.checkout(release_branch_name)
+            contents_dir = payloads[release.pk]
+            self.add_release_files(contents_dir)
+            self.add_readme(contents_dir)
 
         # check for changes before committing
         if not self.repo.is_dirty():
@@ -1405,7 +1415,6 @@ class CodebaseGitRepositoryApi:
         if not releases:
             # nothing to do, return the existing repo
             return Repo(self.repo_dir)
-        self.initialize(should_exist=True)
         # make sure the releases are higher than the latest mirrored release
         latest_built_state = self.codebase.latest_release_git_ref_sync_state()
         if latest_built_state is not None:
@@ -1417,8 +1426,10 @@ class CodebaseGitRepositoryApi:
         # make sure the releases are ordered by version number
         releases = sorted(releases, key=lambda r: Version(r.version_number))
         # append releases to the git repo by adding files, committing, and creating a branch
-        for release in releases:
-            self.build_release_refs(release)
+        with self._verified_release_payloads(releases) as payloads:
+            self.initialize(should_exist=True)
+            for release in releases:
+                self.build_release_refs(release, payloads[release.pk])
         self.checkout_main(update_main_git_ref_sync_state=True)
         return Repo(self.repo_dir)
 
@@ -1433,11 +1444,12 @@ class CodebaseGitRepositoryApi:
         releases = self.codebase.mirrorable_releases()
         if not releases:
             raise ValidationError("Must have at least one public release to build from")
-        if self.repo_dir.exists():
-            shutil.rmtree(self.repo_dir)
-        self.initialize()
-        for release in releases:
-            self.build_release_refs(release)
+        with self._verified_release_payloads(releases) as payloads:
+            if self.repo_dir.exists():
+                shutil.rmtree(self.repo_dir)
+            self.initialize()
+            for release in releases:
+                self.build_release_refs(release, payloads[release.pk])
         self.checkout_main(update_main_git_ref_sync_state=True)
         return Repo(self.repo_dir)
 
