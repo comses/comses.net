@@ -1,3 +1,63 @@
+x-app-dependencies: &app-dependencies
+  db:
+    condition: service_healthy
+  elasticsearch:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+  vite:
+    condition: service_started
+
+x-app-service: &app-service
+  image: comses/server
+  init: true
+  stop_grace_period: 3m
+  secrets:
+    - voyager_ai_api_key
+    - cloudflare_ai_api_token
+    - datacite_api_password
+    - db_password
+    - discourse_api_key
+    - discourse_sso_secret
+    - django_secret_key
+    - download_analytics_hmac_key
+    - github_client_secret
+    - orcid_client_secret
+    - github_integration_app_private_key
+    - github_integration_app_webhook_secret
+    - hcaptcha_secret
+    - librarian_sso_secret
+    - mail_api_key
+    - youtube_api_key
+  volumes:
+    - type: bind
+      source: ${COMSES_APP_ROOT:-.}/deploy/elasticsearch.conf.d
+      target: /etc/elasticsearch
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${COMSES_SHARED_ROOT:-./docker/shared}
+      target: /shared
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${COMSES_LOG_ROOT:-./docker/shared/logs}
+      target: /shared/logs
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${COMSES_APP_ROOT:-.}/.env
+      target: /etc/environment
+      read_only: true
+      bind:
+        create_host_path: false
+  env_file:
+    - ./.env
+  networks:
+    - default
+    - search
+
 services:
   redis:
     image: redis:8-alpine
@@ -104,62 +164,25 @@ services:
         bind:
           create_host_path: false
   server:
+    <<: *app-service
     build: django
-    image: comses/server
-    secrets:
-      - voyager_ai_api_key
-      - cloudflare_ai_api_token
-      - datacite_api_password
-      - db_password
-      - discourse_api_key
-      - discourse_sso_secret
-      - django_secret_key
-      - download_analytics_hmac_key
-      - github_client_secret
-      - orcid_client_secret
-      - github_integration_app_private_key
-      - github_integration_app_webhook_secret
-      - hcaptcha_secret
-      - librarian_sso_secret
-      - mail_api_key
-      - youtube_api_key
-    volumes:
-      - type: bind
-        source: ${COMSES_APP_ROOT:-.}/deploy/elasticsearch.conf.d
-        target: /etc/elasticsearch
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${COMSES_SHARED_ROOT:-./docker/shared}
-        target: /shared
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${COMSES_LOG_ROOT:-./docker/shared/logs}
-        target: /shared/logs
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ${COMSES_APP_ROOT:-.}/.env
-        target: /etc/environment
-        read_only: true
-        bind:
-          create_host_path: false
+    depends_on: *app-dependencies
+  worker:
+    <<: *app-service
+    command: ["/code/deploy/huey.sh"]
     depends_on:
-      db:
-        condition: service_healthy
-      elasticsearch:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      vite:
+      <<: *app-dependencies
+      server:
         condition: service_started
-    env_file:
-      - ./.env
-    networks:
-      - default
-      - search
+  scheduler:
+    <<: *app-service
+    command: ["/usr/local/bin/comses-scheduler"]
+    environment:
+      TZ: Etc/UTC
+    depends_on:
+      <<: *app-dependencies
+      server:
+        condition: service_started
 
 networks:
   search:
