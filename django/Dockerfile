@@ -12,7 +12,8 @@ ENV VIRTUAL_ENV=/home/comses/virtualenvs/comses.venv
 ENV PATH=/usr/lib/postgresql/16/bin:${VIRTUAL_ENV}/bin:$PATH
 
 RUN if [ "$UBUNTU_APT_HTTPS" = true ]; then \
-        sed -i -E 's@http://((archive|security)\.ubuntu\.com/ubuntu)@https://\1@g' /etc/apt/sources.list; \
+        find /etc/apt -maxdepth 2 -type f \( -name sources.list -o -name '*.list' -o -name '*.sources' \) \
+            -exec sed -i -E 's@http://((archive|security)\.ubuntu\.com/ubuntu)@https://\1@g' {} +; \
     fi \
     && rm -f /etc/apt/apt.conf.d/docker-clean \
     && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
@@ -45,7 +46,7 @@ RUN --mount=type=cache,target=/var/lib/apt,sharing=locked \
         python3-venv \
         && update-alternatives --install /usr/bin/python python /usr/bin/python3 1000 \
         && python -m venv ${VIRTUAL_ENV} \
-        && apt-get autoremove -y && apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+        && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
 ARG REQUIREMENTS_FILE
 COPY ${REQUIREMENTS_FILE} requirements.txt /tmp/
@@ -86,7 +87,7 @@ RUN --mount=type=cache,target=/var/lib/apt,sharing=locked \
         && mkdir -p /etc/service/django /etc/service/huey \
         && touch /etc/service/django/run /etc/service/huey/run \
         && chmod a+x /etc/service/django/run /etc/service/huey/run \
-        && apt-get autoremove -y && apt-get clean && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+        && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
 COPY --from=builder ${VIRTUAL_ENV} ${VIRTUAL_ENV}
 # A stable path also works for cron and commands outside the application venv.
