@@ -6,6 +6,8 @@ coveralls
 django-debug-toolbar
 django-debug-toolbar-request-history
 django-fixture-magic
+ipython
+pgcli
 # https://hypothesis.readthedocs.io/en/latest/django.html
 hypothesis[django]
 sphinx

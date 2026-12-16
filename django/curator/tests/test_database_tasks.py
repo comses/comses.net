@@ -7,7 +7,35 @@ from unittest.mock import patch
 
 from invoke import Context
 
-from curator.invoke_tasks.database import dump_migration, restore_from_dump
+from curator.invoke_tasks import base
+from curator.invoke_tasks.database import dump_migration, restore_from_dump, shell
+
+
+class InteractiveTaskTests(TestCase):
+    def test_django_shell_works_without_ipython(self):
+        ctx = Context()
+        with (
+            patch.object(base, "find_spec", return_value=None),
+            patch.object(base, "dj") as run_django,
+        ):
+            base.sh(ctx, print_sql=True)
+
+        run_django.assert_called_once_with(ctx, "shell_plus --plain --print-sql", pty=True)
+
+    def test_postgres_shell_uses_the_available_client(self):
+        ctx = Context()
+        config = {"db_host": "db", "db_name": "staging", "db_user": "comsesnet"}
+        for available, client in ((None, "psql"), ("/usr/local/bin/pgcli", "pgcli")):
+            with (
+                self.subTest(client=client),
+                patch("curator.invoke_tasks.database.shutil.which", return_value=available),
+                patch("curator.invoke_tasks.database.get_database_settings", return_value=config),
+                patch("curator.invoke_tasks.database.create_pgpass_file") as create_pgpass,
+                patch.object(ctx, "run") as run,
+            ):
+                shell(ctx, db_key="staging")
+                create_pgpass.assert_called_once_with(ctx, db_key="staging")
+                run.assert_called_once_with(f"{client} -h db -d staging -U comsesnet", pty=True)
 
 
 class MigrationDumpTaskTests(TestCase):

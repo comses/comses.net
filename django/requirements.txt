@@ -59,7 +59,5 @@ uwsgitop==0.12
 wagtail==7.4.3
 wagtail-modeladmin==2.2.0
 invoke<3.0,>=2.0
-ipython
-pgcli
 git+https://github.com/comses/codemeticulous.git
 sqlparse>=0.5.4 # not directly required, pinned by Snyk to avoid a vulnerability
