@@ -12,6 +12,7 @@ import semver
 from packaging.version import Version
 from abc import ABC
 from collections import defaultdict
+from copy import copy
 from datetime import date, timedelta
 from http import HTTPStatus
 
@@ -64,7 +65,7 @@ from .fs import (
     FileCategories,
     MessageLevels,
 )
-from .metadata import CodeMetaConverter, DataCiteConverter, CitationFileFormatConverter, coerce_codemeta
+from .metadata import CodeMetaConverter, DataCiteConverter, CitationFileFormatConverter
 
 logger = logging.getLogger(__name__)
 
@@ -1549,13 +1550,14 @@ class Codebase(index.Indexed, ModeratedContent, ClusterableModel):
             self.save()
         return release
 
+    @transaction.atomic
     def save(self, rebuild_metadata=True, rebuild_release_metadata=True, **kwargs):
         """save the codebase and optionally rebuild metadata by updating codemeta_snapshot.
         If rebuild_release_metadata is True, refresh internal releases and published imported releases.
         """
         if rebuild_metadata and self.pk:
             logger.debug("Building codemeta for codebase: %s", self)
-            self.codemeta_snapshot = self.codemeta.dict(serialize=True)
+            self.codemeta_snapshot = CodeMetaConverter.validated_snapshot(self)
         super().save(**kwargs)
         # saving releases will trigger metadata rebuilding and updating
         # the fs and git mirror if one exists
@@ -2329,10 +2331,31 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             return existing_release_contributor
 
     @transaction.atomic
-    def publish(self):
-        self.validate_publishable()
-        self._publish()
-        from .tasks import sync_release_submitter_to_discourse
+    def publish(self, *, version_number=None):
+        codebase = self.codebase
+        codebase.refresh_from_db(from_queryset=Codebase.objects.select_for_update())
+        stored_status = CodebaseRelease.objects.select_for_update().values_list("status", flat=True).get(pk=self.pk)
+        if stored_status != self.status:
+            raise ValidationError(
+                {"non_field_errors": [_("The release status changed. Reload the release and try again.")]}
+            )
+        if self.live and version_number is None:
+            return
+
+        candidate = self._publication_preflight(version_number)
+        candidate.save(rebuild_metadata=False)
+        codebase.latest_version = candidate
+        codebase.live = True
+        codebase.last_published_on = candidate.last_published_on
+        if codebase.first_published_at is None:
+            codebase.first_published_at = candidate.last_published_on
+        codebase.save(rebuild_release_metadata=False)
+
+        from .tasks import sync_release_submitter_to_discourse, update_fs_release_metadata
+
+        if candidate.get_fs_api().build_archive_from_submission():
+            transaction.on_commit(lambda release_id=self.id: update_fs_release_metadata(release_id), robust=True)
+        self.refresh_from_db()
 
         sync_release_submitter_to_discourse(self.id)
         if self.peer_reviewed:
@@ -2346,26 +2369,17 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
 
             transaction.on_commit(lambda: append_releases_to_local_git_repo(self.codebase.id))
 
-    def _publish(self):
-        if not self.live:
-            now = timezone.now()
-            if self.first_published_at is None:
-                self.first_published_at = now
-            self.last_published_on = now
-            self.status = self.Status.PUBLISHED
-            codebase = self.codebase
-            codebase.latest_version = self
-            codebase.live = True
-            codebase.last_published_on = now
-            if codebase.first_published_at is None:
-                codebase.first_published_at = now
-            # Save both snapshots before installing the archive for this publication.
-            self.save(rebuild_fs=False)
-            codebase.save(rebuild_metadata=True, rebuild_release_metadata=False)
-            if self.get_fs_api().build_archive_from_submission():
-                from .tasks import update_fs_release_metadata
-
-                transaction.on_commit(lambda release_id=self.id: update_fs_release_metadata(release_id), robust=True)
+    def _publication_preflight(self, version_number):
+        candidate = copy(self)
+        candidate.set_version_number(self.version_number if version_number is None else version_number)
+        candidate.validate_publishable()
+        now = timezone.now()
+        candidate.first_published_at = candidate.first_published_at or now
+        candidate.last_published_on = now
+        candidate.last_modified = now
+        candidate.status = self.Status.PUBLISHED
+        candidate.codemeta_snapshot = CodeMetaConverter.validated_snapshot(candidate)
+        return candidate
 
     @transaction.atomic
     def unpublish(self):
@@ -2415,9 +2429,13 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         if self.doi and self.first_published_at and version_number != self.version_number:
             raise ValidationError({"version_number": ["You cannot change the version number of a release with a DOI."]})
         try:
-            semver.parse(version_number)
-        except ValueError:
-            raise ValidationError({"version_number": [f"{version_number} is not a valid semantic version string."]})
+            parsed = semver.parse(version_number)
+            if parsed["prerelease"] or parsed["build"]:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ValidationError(
+                {"version_number": [_("Enter a semantic version in MAJOR.MINOR.PATCH format.")]}
+            ) from None
         existing_version_numbers = (
             self.codebase.releases.exclude(id=self.id)
             .order_by("version_number")
@@ -2434,7 +2452,7 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         self.version_number = version_number
 
     @transaction.atomic
-    def save(self, rebuild_metadata=True, defer_fs=True, *, rebuild_fs=True, **kwargs):
+    def save(self, rebuild_metadata=True, defer_fs=True, **kwargs):
         """Save release metadata and refresh generated archive files after commit by default."""
         if not rebuild_metadata:
             return super().save(**kwargs)
@@ -2444,24 +2462,12 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             # Conversion reads related objects and needs a saved release.
             super().save(**kwargs)
         old_snapshot = self.codemeta_snapshot
-        try:
-            self.codemeta_snapshot = self.codemeta.dict(serialize=True)
-        except Exception as exc:
-            if not self.live:
-                raise
-            logger.exception("Could not generate published CodeMeta for release %s", self.pk)
-            # Publication sets status in memory before saving. Only a previously
-            # published row can supply a fallback, never the draft or a copied release.
-            snapshot = None if creating else self._stored_published_codemeta()
-            if snapshot is None:
-                raise ValidationError(_("Could not generate CodeMeta and no valid published snapshot exists.")) from exc
-            self.codemeta_snapshot = snapshot
-            return super().save(**kwargs)
+        self.codemeta_snapshot = CodeMetaConverter.validated_snapshot(self)
 
         if creating:
             return super().save(update_fields=["codemeta_snapshot"])
         super().save(**kwargs)
-        if rebuild_fs and old_snapshot != self.codemeta_snapshot:
+        if old_snapshot != self.codemeta_snapshot:
             if defer_fs:
                 from .tasks import update_fs_release_metadata
 
@@ -2474,26 +2480,6 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
                 transaction.on_commit(lambda release_id=self.id: update_fs_release_metadata(release_id))
             else:
                 self.get_fs_api().rebuild_metadata()
-
-    def _stored_published_codemeta(self):
-        # Lock only on fallback so a stale instance cannot restore an older snapshot.
-        snapshot = (
-            CodebaseRelease.objects.select_for_update()
-            .filter(pk=self.pk, status=self.Status.PUBLISHED, version_number=self.version_number)
-            .values_list("codemeta_snapshot", flat=True)
-            .first()
-        )
-        if (
-            isinstance(snapshot, dict)
-            and snapshot.get("@type") == "SoftwareSourceCode"
-            and snapshot.get("@context") == "https://w3id.org/codemeta/3.0"
-            and snapshot.get("version") == self.version_number
-            and snapshot.get("@id")
-            and snapshot["@id"] in (self.comses_permanent_url, self.permanent_url)
-            and coerce_codemeta(snapshot) is not None
-        ):
-            return snapshot
-        return None
 
     @classmethod
     def get_indexed_objects(cls):

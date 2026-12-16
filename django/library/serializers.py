@@ -633,6 +633,10 @@ class DownloadRequestSerializer(serializers.ModelSerializer):
         )
 
 
+class CodebaseReleasePublishSerializer(serializers.Serializer):
+    version_number = serializers.CharField(max_length=32, trim_whitespace=False)
+
+
 class CodebaseReleaseSerializer(serializers.ModelSerializer):
     absolute_url = serializers.URLField(
         source="get_absolute_url",

@@ -192,6 +192,12 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
         claim = parent.datacite_logs.get()
         self.assertIsNone(Codebase.objects.get(pk=parent.pk).doi)
         self.assertEqual(remote[claim.doi]["url"], parent.comses_permanent_url)
+        with patch.object(CodeMetaConverter, "_convert_codebase", side_effect=ValueError("conversion failed")):
+            mint_parent_codebases(interactive=False, dry_run=False)
+        claim.refresh_from_db()
+        self.assertEqual(claim.http_status, 102)
+        self.assertIsNone(Codebase.objects.get(pk=parent.pk).doi)
+
         mint_parent_codebases(interactive=False, dry_run=False)
         parent.refresh_from_db()
         claim.refresh_from_db()
@@ -199,7 +205,7 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
         self.assertEqual(claim.http_status, 200)
         self.assertEqual(claim.action, DataCiteAction.CREATE_CODEBASE_DOI)
         self.assertEqual(parent.datacite_logs.count(), 1)
-        self.registry.get_metadata.assert_called_once_with(parent.doi)
+        self.assertEqual([entry.args for entry in self.registry.get_metadata.call_args_list], [(parent.doi,)] * 2)
         self.registry.public_doi.assert_called_once()
         self.release.refresh_from_db()
         self.assertEqual(self.release.doi, version_doi)
@@ -306,6 +312,39 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
         self.assertEqual(result.pk, claim.pk)
         self.assertEqual([c.kwargs["doi"] for c in self.registry.public_doi.call_args_list], [claim.doi, claim.doi])
 
+    def test_local_codemeta_failure_retries_same_registered_doi(self):
+        original_snapshot = self.release.codemeta_snapshot
+        remote = {}
+
+        def register(payload, url, doi):
+            remote[doi] = {"url": url, "state": "findable"}
+            return doi
+
+        self.registry.public_doi.side_effect = register
+        self.registry.get_metadata.side_effect = remote.__getitem__
+        with (
+            patch.object(CodeMetaConverter, "license_to_creative_work", side_effect=ValueError("conversion failed")),
+            self.assertRaisesRegex(RuntimeError, "Local CodeMeta generation must be retried"),
+        ):
+            schedule_mint_public_doi.call_local(self.release.pk)
+
+        claim = self.release.datacite_logs.get()
+        self.assertEqual(claim.http_status, 102)
+        self.release.refresh_from_db()
+        self.assertIsNone(self.release.doi)
+        self.assertEqual(self.release.codemeta_snapshot, original_snapshot)
+
+        completed, ok = schedule_mint_public_doi.call_local(self.release.pk)
+        self.assertTrue(ok)
+        self.assertEqual(completed.pk, claim.pk)
+        self.assertEqual(completed.http_status, 200)
+        self.release.refresh_from_db()
+        self.assertEqual(self.release.doi, claim.doi)
+        self.assertEqual(self.release.codemeta_snapshot["@id"], f"https://doi.org/{claim.doi}")
+        self.assertEqual(self.release.datacite_logs.count(), 1)
+        self.registry.get_metadata.assert_called_once_with(claim.doi)
+        self.registry.public_doi.assert_called_once()
+
     def test_conflicting_remote_target_is_never_adopted(self):
         self.registry.public_doi.side_effect = Timeout()
         with self.assertRaises(Timeout):
@@ -319,7 +358,7 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
         self.registry.public_doi.assert_called_once()
 
     def test_existing_doi_without_log_is_preserved(self):
-        self.release.doi = "10.1234/existing"
+        self.release.doi = f"{settings.DATACITE_PREFIX}/existing"
         self.release.save()
         result, ok = self.mint()
         self.assertTrue(ok)
@@ -336,10 +375,10 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
 
     def test_parent_doi_command_preserves_legacy_release_identifier(self):
         self.release.doi = "2286.0/legacy"
-        self.release.save()
+        self.release.save(rebuild_metadata=False, update_fields=["doi"])
         parent = self.release.codebase
         parent.doi = "10.1234/existing-parent"
-        parent.save()
+        parent.save(rebuild_metadata=False, update_fields=["doi"])
         with patch.object(DataCiteApi, "mint_public_doi") as mint:
             mint_parent_codebases(interactive=False, dry_run=False)
         mint.assert_not_called()

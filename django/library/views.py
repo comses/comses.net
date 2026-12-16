@@ -118,6 +118,7 @@ from .serializers import (
     ProgrammingLanguageSerializer,
     ReleaseContributorSerializer,
     CodebaseReleaseEditSerializer,
+    CodebaseReleasePublishSerializer,
     CodebaseImageSerializer,
     PeerReviewInvitationSerializer,
     PeerReviewInvitationRequestSerializer,
@@ -1306,13 +1307,14 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
             status=status.HTTP_200_OK,
         )
 
+    @extend_schema(request=CodebaseReleasePublishSerializer)
     @action(detail=True, methods=["post"])
     @transaction.atomic
     def publish(self, request, **kwargs):
-        version_number = request.data["version_number"]
+        serializer = CodebaseReleasePublishSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
         codebase_release = self.get_object()
-        codebase_release.set_version_number(version_number)
-        codebase_release.publish()
+        codebase_release.publish(version_number=serializer.validated_data["version_number"])
         return Response(data=codebase_release.version_number, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["post"])

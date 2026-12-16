@@ -20,6 +20,7 @@ from django.urls import reverse
 from rest_framework.test import APIClient
 
 from library.fs import FileCategories
+from library.metadata import CodeMetaConverter
 from library.models import OS, Codebase
 from library.tasks import update_fs_release_metadata
 from library.tests.base import CodebaseFactory, ReleaseSetup
@@ -44,7 +45,7 @@ class PublishedMetadataEditTests(TestCase):
             self.assertFalse(self.release.peer_reviewed)
             self.assertFalse(self.release.is_published)
 
-    def test_failed_codemeta_refresh_preserves_published_doi_snapshot(self):
+    def test_failed_codemeta_refresh_rolls_back_release_and_codebase_edits(self):
         doi = f"{settings.DATACITE_PREFIX}/published"
         self.release.doi = doi
         self.release.publish()
@@ -53,21 +54,47 @@ class PublishedMetadataEditTests(TestCase):
         self.assertEqual(original["version"], self.release.version_number)
         archive = self.release.get_fs_api().archivepath
         archive_digest = hashlib.sha256(archive.read_bytes()).digest()
+        original_notes = self.release.release_notes.raw
+        original_title = self.parent.title
 
-        with patch(
-            "library.metadata.CodeMetaConverter.license_to_creative_work", side_effect=ValueError("conversion failed")
+        with (
+            patch(
+                "library.metadata.CodeMetaConverter.license_to_creative_work", side_effect=ValueError("internal error")
+            ),
+            self.captureOnCommitCallbacks(execute=False) as callbacks,
         ):
             response = self.client.patch(
                 self.url, {"releaseNotes": "Corrected notes"}, format="json", HTTP_ACCEPT="application/json"
             )
-        self.assertEqual(response.status_code, 200, response.data)
+            parent_response = self.client.patch(
+                self.parent.get_absolute_url(),
+                {"title": "Corrected title"},
+                format="json",
+                HTTP_ACCEPT="application/json",
+            )
+        for failed_response in (response, parent_response):
+            self.assertEqual(failed_response.status_code, 400, failed_response.data)
+            errors = " ".join(failed_response.json()["nonFieldErrors"])
+            self.assertIn("Contact CoMSES support", errors)
+            self.assertIn(failed_response.headers["X-Request-ID"], errors)
+            self.assertNotIn("internal error", errors)
+        self.assertEqual(callbacks, [])
         self.release.refresh_from_db()
-        self.assertEqual(self.release.release_notes.raw, "Corrected notes")
+        self.parent.refresh_from_db()
+        self.assertEqual(self.release.release_notes.raw, original_notes)
+        self.assertEqual(self.parent.title, original_title)
         self.assertEqual(self.release.codemeta_snapshot, original)
         self.assertEqual(self.client.get(self.url, HTTP_ACCEPT="application/ld+json").json(), original)
         self.assertEqual(hashlib.sha256(archive.read_bytes()).digest(), archive_digest)
 
-        self.release.save(defer_fs=False)
+        with (
+            patch("library.tasks.update_fs_release_metadata", side_effect=update_fs_release_metadata.call_local),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            response = self.client.patch(
+                self.url, {"releaseNotes": "Corrected notes"}, format="json", HTTP_ACCEPT="application/json"
+            )
+            self.assertEqual(response.status_code, 200, response.data)
         with ZipFile(archive) as package:
             refreshed = json.loads(package.read("codemeta.json"))
         self.assertEqual(refreshed["releaseNotes"], "Corrected notes")
@@ -87,7 +114,7 @@ class PublishedMetadataEditTests(TestCase):
                 HTTP_ACCEPT="application/json",
             )
         self.assertEqual(response.status_code, 400, response.data)
-        self.assertIn("no valid published snapshot", str(response.data))
+        self.assertIn("Could not generate valid citation metadata", str(response.data))
         self.release.refresh_from_db()
         self.parent.refresh_from_db()
         self.assertFalse(self.release.is_published)
@@ -97,6 +124,45 @@ class PublishedMetadataEditTests(TestCase):
         self.assertFalse(archive.exists())
         self.client.force_authenticate(None)
         self.assertIn(self.client.get(self.url, HTTP_ACCEPT="application/ld+json").status_code, (403, 404))
+
+    def test_publication_saves_exactly_the_snapshot_validated_in_preflight(self):
+        convert = CodeMetaConverter.convert_release
+        snapshots = []
+        version = "1.2.3"
+
+        def observe_preflight(candidate):
+            self.assertTrue(candidate.is_published)
+            self.assertEqual(candidate.version_number, version)
+            self.assertFalse(self.parent.releases.get(pk=self.release.pk).is_published)
+            self.assertIsNotNone(candidate.last_published_on)
+            codemeta = convert(candidate)
+            snapshots.append(codemeta.dict(serialize=True))
+            return codemeta
+
+        with patch.object(CodeMetaConverter, "convert_release", side_effect=observe_preflight) as preflight:
+            response = self.client.post(
+                self.url + "publish/", {"versionNumber": version}, format="json", HTTP_ACCEPT="application/json"
+            )
+        self.assertEqual(response.status_code, 200, response.data)
+        preflight.assert_called_once()
+        self.release.refresh_from_db()
+        self.assertEqual(self.release.codemeta_snapshot, snapshots[0])
+        with ZipFile(self.release.get_fs_api().archivepath) as archive:
+            self.assertEqual(json.loads(archive.read("codemeta.json")), snapshots[0])
+
+    def test_publication_checks_version_before_conversion(self):
+        with patch.object(CodeMetaConverter, "convert_release") as convert:
+            for payload in ({}, {"versionNumber": "1.2.3-rc.1"}):
+                with self.subTest(payload=payload):
+                    response = self.client.post(
+                        self.url + "publish/", payload, format="json", HTTP_ACCEPT="application/json"
+                    )
+                    self.assertEqual(response.status_code, 400, response.data)
+                    self.assertIn("versionNumber", response.json())
+            convert.assert_not_called()
+        self.release.refresh_from_db()
+        self.assertFalse(self.release.is_published)
+        self.assertFalse(self.release.get_fs_api().archivepath.exists())
 
     def test_publication_without_generated_cff_schedules_retry_after_commit(self):
         with (
@@ -147,20 +213,20 @@ class PublishedMetadataEditTests(TestCase):
         with ZipFile(api.archivepath) as archive:
             self.assertEqual(yaml.safe_load(archive.read("CITATION.cff"))["title"], "Corrected citation title")
 
-    def test_failed_refresh_rejects_a_snapshot_from_a_different_release(self):
+    def test_codemeta_failure_reports_invalid_stored_doi(self):
         self.release.publish()
-        wrong_record = {**self.release.codemeta_snapshot, "@id": "https://example.org/other-release"}
-        self.parent.releases.filter(pk=self.release.pk).update(codemeta_snapshot=wrong_record)
-        with patch(
-            "library.metadata.CodeMetaConverter.license_to_creative_work", side_effect=ValueError("conversion failed")
-        ):
-            response = self.client.patch(
-                self.url, {"releaseNotes": "Corrected notes"}, format="json", HTTP_ACCEPT="application/json"
-            )
+        original = self.release.codemeta_snapshot
+        invalid_doi = f"{settings.DATACITE_PREFIX}/invalid?query"
+        self.parent.releases.filter(pk=self.release.pk).update(doi=invalid_doi)
+        response = self.client.patch(
+            self.url, {"releaseNotes": "Corrected notes"}, format="json", HTTP_ACCEPT="application/json"
+        )
         self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("stored DOI", " ".join(response.json()["nonFieldErrors"]))
         self.release.refresh_from_db()
         self.assertNotEqual(self.release.release_notes.raw, "Corrected notes")
-        self.assertEqual(self.release.codemeta_snapshot, wrong_record)
+        self.assertEqual(self.release.codemeta_snapshot, original)
+        self.assertEqual(self.release.doi, invalid_doi)
 
     def test_published_corrections_preserve_payload(self):
         doi = f"{settings.DATACITE_PREFIX}/published"

@@ -23,6 +23,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
+from .metadata import CodeMetaValidationError
 from .models import (
     Codebase,
     CodebaseRelease,
@@ -236,7 +237,7 @@ class DataCiteApi:
                         )
                     # The metadata may have been edited while the POST was in flight.
                     # An unknown hash leaves the record eligible for metadata synchronization.
-                    return self._finish_registration(item, claim, metadata_hash="")
+                    return self._finalize_claim(item, claim, metadata_hash="")
 
             metadata, payload = self._validate_metadata(item.datacite)
             registered = self.datacite_client.public_doi(payload, url=url, doi=claim.doi)
@@ -251,7 +252,18 @@ class DataCiteApi:
                 metadata_hash=claim.metadata_hash,
             )
             return log, False
-        return self._finish_registration(item, claim, metadata.hash())
+        return self._finalize_claim(item, claim, metadata.hash())
+
+    def _finalize_claim(self, target, claim, metadata_hash):
+        try:
+            return self._finish_registration(target, claim, metadata_hash)
+        except CodeMetaValidationError:
+            # Local assignment rolled back. Keep the reserved DOI for reconciliation.
+            DataCiteRegistrationLog.objects.filter(pk=claim.pk, http_status=HTTPStatus.PROCESSING).update(
+                message="Registered at DataCite. Local CodeMeta generation must be retried."
+            )
+            claim.refresh_from_db()
+            return claim, claim.http_status == HTTPStatus.OK
 
     @staticmethod
     @transaction.atomic
@@ -592,7 +604,8 @@ class DataCiteApi:
             mint_release_doi_log, ok = self.mint_public_doi(release)
             if not ok:
                 logger.error("Could not mint DOI for release %s. Skipping.", release.pk)
-                invalid_releases.append((release, mint_release_doi_log, "Unable to mint DOI for release"))
+                message = mint_release_doi_log.message or "Unable to mint DOI for release"
+                invalid_releases.append((release, mint_release_doi_log.http_status, message))
                 continue
 
             logger.debug("Updating metadata for parent codebase of release %s", release.pk)

@@ -175,7 +175,7 @@ CodeMeta is the canonical external interchange representation generated from the
 | publication timestamps          | `datePublished`, `copyrightYear` | Derive from the release publication event.                                                                                  |
 ```
 
-Unpublished releases currently expose only minimal generated CodeMeta (`SoftwareSourceCode` type and name). Full public CodeMeta MUST be generated synchronously during publication after the release status and publication timestamps have been set.
+Unpublished releases expose minimal generated CodeMeta (`SoftwareSourceCode` type and name). The backend publication preflight validates the selected version, required metadata, submitted files, and review state under the publication locks. It generates full public CodeMeta from the proposed published state and timestamps. Publication stores the same validated snapshot and uses it to build the archive.
 
 `CITATION.cff` is optional. CoMSES derives its generated CFF from CodeMeta and records its provenance in the archival package. A submitted CFF stays at its original path with its original bytes. A root-level CFF without recorded generated provenance is preserved, including in legacy packages. If CFF generation fails, CoMSES logs the release ID, publishes or refreshes the package with its required CodeMeta, and retries the generated export in the background. The archive omits any stale CoMSES-generated CFF until a retry succeeds.
 
@@ -186,6 +186,8 @@ DataCite metadata MUST include the CoMSES publisher identity, software resource 
 ## Snapshots, packages, and synchronization
 
 `codemeta_snapshot` is a cache of generated CodeMeta. A normal model `save()` rebuilds the relevant snapshot. QuerySet `update()` bypasses this behavior and MUST NOT be used for metadata changes unless the caller also performs an explicit, verified rebuild.
+
+If a metadata edit fails CodeMeta conversion, the edit MUST roll back and the web interface receives an actionable validation error. If DOI registration succeeds at DataCite and local CodeMeta conversion fails, the claim stays pending for retry. The DOI and the new snapshot are saved together before the claim is marked complete.
 
 When a release snapshot changes, the package metadata MUST be rebuilt. A deferred rebuild MUST be enqueued only after the database transaction commits. Tasks MUST accept stable record identifiers, reread current database state, and be safe to retry. Publication performs the release and codebase metadata rebuild synchronously so the public archive and database become visible in a consistent state.
 
