@@ -21,6 +21,26 @@ runs:
         esac
         "${compose[@]}" build --print server vite > .ci-compose-bake.json
 
+    - name: configure the Docker Hub pull-through cache
+      shell: bash
+      run: |
+        config=/etc/docker/daemon.json
+        staged=$(mktemp)
+        trap 'rm -f "$staged"' EXIT
+        {
+          if sudo test -f "$config"; then
+            sudo cat "$config"
+          else
+            printf '{}\n'
+          fi
+        } | jq '
+          .["registry-mirrors"] =
+            (["https://mirror.gcr.io"] + ((.["registry-mirrors"] // []) | map(select(. != "https://mirror.gcr.io"))))
+        ' > "$staged"
+        sudo dockerd --validate --config-file "$staged"
+        sudo install -m 0600 "$staged" "$config"
+        sudo systemctl restart docker
+
     # The hosted runner uses the containerd image store, so its default
     # builder can use the GHA cache without pulling a BuildKit daemon.
     - name: build and load Compose images
