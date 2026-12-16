@@ -206,7 +206,8 @@ secrets: $(SECRETS_DIR) $(GENERATED_SECRETS)
 .PHONY: deploy
 deploy:
 	@"$(DEPLOY_SCRIPTS_DIR)/deploy-preflight"
-	+@$(MAKE) build
+	+@$(MAKE) docker-compose.yml secrets
+	@$(COMPOSE) $(COMPOSE_ASSET_PROFILE) build --parallel $(DOCKER_BUILD_FLAGS)
 	$(COMPOSE) pull -q db redis elasticsearch
 ifneq ($(DEPLOY_ENVIRONMENT),dev)
 	$(COMPOSE) pull -q nginx

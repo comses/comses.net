@@ -45,16 +45,21 @@ Failures identify the invariant and relevant storage paths, not credential value
 1. Infrastructure selects the exact candidate and runs its application preflight.
 2. Under infrastructure's operation lock, `make deploy` checks source Compose
    configuration and current storage/ownership before building.
-3. The normal application build renders Compose into a private (`0600`) temporary
-   file, replaces `docker-compose.yml` only on success, and builds/pulls images.
+3. Deployment renders Compose into a private (`0600`) temporary file and
+   replaces `docker-compose.yml` only on success. It builds application images
+   using Docker's build cache, then pulls infrastructure images.
    Failed rendering preserves the previous configuration for operational commands.
 4. Preflight repeats against the **generated** `docker-compose.yml`. Newly
    conflicting owners or changed storage block service startup. In staging and
    production, a one-off Vite asset build must then succeed before `up`.
 5. The normal preparation and infrastructure postflight run, followed by QA.
 
+`make build` passes `--pull` to check for newer application base images.
+Compose versions that compare the runnable image digest, such as v5.8.1,
+can reuse containers when only the image's build provenance changes.
+
 Overlay selection is shared. The early check renders configuration in memory;
-the normal build writes the deployment configuration; the final check validates
+deployment writes the generated configuration; the final check validates
 that generated file. Build and runtime commands explicitly select
 `docker-compose.yml`, so automatic override-file discovery and `COMPOSE_FILE`
 cannot substitute an unchecked configuration. Source rendering selects the

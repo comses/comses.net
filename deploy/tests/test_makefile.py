@@ -176,7 +176,7 @@ class MakefileContractTests(unittest.TestCase):
                     asset_profile = ["--profile", "assets"] if deployment in ("staging", "prod") else []
                     expected = [
                         files + asset_profile + ["config"],
-                        [*asset_profile, "build", "--pull", "--parallel"],
+                        [*asset_profile, "build", "--parallel"],
                         ["pull", "-q", "db", "redis", "elasticsearch"],
                     ]
                     if deployment != "dev":
@@ -193,6 +193,11 @@ class MakefileContractTests(unittest.TestCase):
                         list(self.secrets.glob("borg_replication_*")),
                         "application recreated retired Borg push secrets",
                     )
+
+    def test_explicit_build_pulls_base_images(self):
+        _, records = self.run_make("build", environment={"DOCKER_BUILD_FLAGS": "--quiet"})
+        commands = self.assert_compose_prefix(records)
+        self.assertIn(["--profile", "assets", "build", "--pull", "--parallel", "--quiet"], commands)
 
     def test_failed_vite_build_blocks_runtime_start(self):
         result, records = self.run_make("deploy", "prod", environment={"FAKE_VITE_FAIL": "1"}, check=False)
@@ -344,7 +349,7 @@ class MakefileContractTests(unittest.TestCase):
         result, records = self.run_make("deploy", "prod", environment={"FAKE_PREFLIGHT_FAIL_ON": "2"}, check=False)
         self.assertNotEqual(result.returncode, 0)
         commands = self.assert_compose_prefix(records)
-        self.assertIn(["--profile", "assets", "build", "--pull", "--parallel"], commands)
+        self.assertIn(["--profile", "assets", "build", "--parallel"], commands)
         self.assertNotIn(["up", "-d", "--quiet-pull"], commands)
         self.assertEqual(commands[-1], {"event": "ownership"})
 
