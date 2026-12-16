@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -159,8 +160,6 @@ class SeedProvisioningTests(unittest.TestCase):
         self.assertEqual(result["MIDDLEWARE"][0], "core.external_auth.ExternalAuthMiddleware")
 
     def test_compose_profile_replaces_public_port_and_normal_init(self):
-        import shutil
-
         if not shutil.which("docker"):
             self.skipTest("Docker Compose CLI unavailable; no daemon is needed")
         if subprocess.run(["docker", "compose", "version"], capture_output=True).returncode:
@@ -213,6 +212,43 @@ class SeedProvisioningTests(unittest.TestCase):
         self.assertEqual(web["nginx"]["ports"], merged["nginx"]["ports"])
         self.assertEqual(web["server"]["restart"], "no")
 
+    def test_deployed_compose_bootstrap_and_dependencies(self):
+        if not shutil.which("docker"):
+            self.skipTest("Docker Compose CLI unavailable; no daemon is needed")
+        if subprocess.run(["docker", "compose", "version"], capture_output=True).returncode:
+            self.skipTest("Docker Compose CLI unavailable; no daemon is needed")
+        env_file = self.root / "compose.env"
+        env_file.write_text("ES_VERSION=9.5.5\nRELEASE_VERSION=fixture\n")
+        for environment in ("staging", "prod"):
+            with self.subTest(environment=environment):
+                command = ["docker", "compose", "--env-file", str(env_file), "-f", "base.yml", "-f", "staging.yml"]
+                if environment == "prod":
+                    command.extend(["-f", "prod.yml"])
+
+                def services(*options):
+                    result = subprocess.run(
+                        [*command, *options, "config", "--no-env-resolution", "--format", "json"],
+                        cwd=ROOT,
+                        env=dict(os.environ, COMPOSE_PROFILES=""),
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    return json.loads(result.stdout)["services"]
+
+                runtime = services()
+                bootstrap = services("-f", "recovery.yml", "-f", workflow.SEARCH_BOOTSTRAP)
+                self.assertIn("server", runtime["nginx"]["depends_on"])
+                dependencies = runtime["server"]["depends_on"]
+                self.assertEqual(dependencies["elasticsearch"]["condition"], "service_healthy")
+                self.assertEqual(dependencies["es02"]["condition"], "service_started")
+                for node, seed in (("elasticsearch", "es02"), ("es02", "elasticsearch")):
+                    self.assertEqual(runtime[node]["environment"]["discovery.seed_hosts"], seed)
+                    self.assertNotIn("cluster.initial_master_nodes", runtime[node]["environment"])
+                    self.assertEqual(
+                        bootstrap[node]["environment"]["cluster.initial_master_nodes"], "elasticsearch,es02"
+                    )
+
     def test_prepare_reuses_normal_deployment_task_without_restore(self):
         self.provisioner.oneoff = Mock()
         self.provisioner.prepare()
@@ -264,15 +300,55 @@ class SeedProvisioningTests(unittest.TestCase):
         self.assertNotEqual(subprocess.run(argv, capture_output=True).returncode, 0)
         self.assertEqual((output / "uwsgi_params").read_bytes(), original["uwsgi_params"][0])
 
-    def test_restore_starts_only_data_and_always_names_archive(self):
-        self.provisioner.oneoff = Mock()
-        self.provisioner.restore(SEED)
-        argv = self.provisioner.call.call_args.args[0]
-        self.assertEqual(argv[-len(workflow.DATA_SERVICES) :], list(workflow.DATA_SERVICES))
-        oneoff = self.provisioner.oneoff.call_args.args
-        self.assertIn("--archive=" + SEED["archive"], oneoff)
-        self.assertIn("--force", oneoff)
-        self.assertNotIn("nginx", argv)
+    def restore_commands(self, storage, cluster_states):
+        state = iter(cluster_states)
+        cluster_uuid = None
+
+        def call(argv, capture=False):
+            nonlocal cluster_uuid
+            if "find" in argv:
+                return storage[argv[argv.index("find") + 1]]
+            if any("/_cluster/health?" in arg for arg in argv):
+                nodes, cluster_uuid = next(state)
+                return json.dumps({"timed_out": nodes != 2, "number_of_nodes": nodes})
+            if "http://localhost:9200/" in argv:
+                return json.dumps({"cluster_uuid": cluster_uuid})
+            return ""
+
+        self.provisioner.call.reset_mock(side_effect=True)
+        self.provisioner.call.side_effect = call
+
+    def test_restore_bootstraps_only_empty_storage_and_applies_normal_config_before_borg(self):
+        for storage in ({"elasticsearch": "", "es02": ""}, {"elasticsearch": "state", "es02": ""}):
+            with self.subTest(storage=storage):
+                self.restore_commands(storage, [(2, "uuid")] * 2)
+                self.assertEqual(self.provisioner.restore(SEED)["elasticsearch_cluster_uuid"], "uuid")
+                commands = [call.args[0] for call in self.provisioner.call.call_args_list]
+                first, second, database_and_redis = [argv for argv in commands if "up" in argv]
+                override = str(self.root / workflow.SEARCH_BOOTSTRAP)
+                self.assertEqual(first[-2:], ["elasticsearch", "es02"])
+                if any(storage.values()):
+                    self.assertIn("--no-recreate", first)
+                    self.assertNotIn(override, first)
+                else:
+                    self.assertIn(override, first)
+                self.assertEqual(second[-2:], ["elasticsearch", "es02"])
+                self.assertNotIn(override, second)
+                self.assertNotIn("--no-recreate", second)
+                self.assertEqual(database_and_redis[-2:], ["db", "redis"])
+                self.assertNotIn(override, database_and_redis)
+                self.assertNotIn("--no-recreate", database_and_redis)
+                self.assertEqual(sum(any("/_cluster/health?" in arg for arg in argv) for argv in commands), 2)
+                self.assertIn("--archive=" + SEED["archive"], commands[-1])
+                self.assertIn("--force", commands[-1])
+
+    def test_restore_leaves_seed_untouched_if_search_is_unready_or_cluster_uuid_changes(self):
+        for states, error in (([(1, "old")], "must join"), ([(2, "old"), (2, "new")], "UUID changed")):
+            with self.subTest(states=states):
+                self.restore_commands(dict.fromkeys(workflow.SEARCH_SERVICES, ""), states)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.provisioner.restore(SEED)
+                self.assertFalse(any("borg.restore" in call.args[0] for call in self.provisioner.call.call_args_list))
 
     def test_preview_never_creates_state_or_runs_docker(self):
         path = self.root / "seed.json"

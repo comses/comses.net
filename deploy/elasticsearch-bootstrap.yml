@@ -1,0 +1,8 @@
+# Use only to form a new cluster with empty data directories on both nodes.
+services:
+  elasticsearch:
+    environment:
+      cluster.initial_master_nodes: elasticsearch,es02
+  es02:
+    environment:
+      cluster.initial_master_nodes: elasticsearch,es02

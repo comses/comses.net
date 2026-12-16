@@ -16,7 +16,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 PHASES = ("configure", "build", "inspect", "restore", "prepare", "validate")
-DATA_SERVICES = ("db", "redis", "elasticsearch", "es02")
+SEARCH_SERVICES = ("elasticsearch", "es02")
+DATA_SERVICES = ("db", "redis", *SEARCH_SERVICES)
+SEARCH_BOOTSTRAP = "deploy/elasticsearch-bootstrap.yml"
+SEARCH_DATA_PATH = "/usr/share/elasticsearch/data"
 CONTAINER_REPO = "/shared/backups/repo"
 
 # Stream the dump through the application's pg_restore, retaining only version
@@ -316,12 +319,46 @@ class Provisioner:
         if info["archives"][0]["id"] != seed["archive_id"]:
             raise ValueError("Selected archive fingerprint does not match seed evidence")
 
+    def search_cluster_uuid(self):
+        request = [*self.compose, "exec", "-T", "elasticsearch", "curl", "--fail", "--silent", "--show-error"]
+        health_url = "http://localhost:9200/_cluster/health?wait_for_nodes=2&wait_for_status=yellow&timeout=120s"
+        health = json.loads(self.call([*request, "--max-time", "125", health_url], True))
+        if health["timed_out"] or health["number_of_nodes"] != len(SEARCH_SERVICES):
+            raise ValueError("Both Elasticsearch nodes must join before restoring the seed")
+        info = json.loads(self.call([*request, "--max-time", "10", "http://localhost:9200/"], True))
+        cluster_uuid = info.get("cluster_uuid")
+        if not cluster_uuid or cluster_uuid == "_na_":
+            raise ValueError("Elasticsearch cluster UUID is unavailable")
+        return cluster_uuid
+
+    def start_data_services(self):
+        existing_data = [
+            self.oneoff(
+                service, "find", SEARCH_DATA_PATH, "-mindepth", "1", "-maxdepth", "1", "-print", "-quit", capture=True
+            )
+            for service in SEARCH_SERVICES
+        ]
+        up = ["up", "--detach", "--wait", "--wait-timeout", "180"]
+        if any(existing_data):
+            # A retry can resume containers from an interrupted bootstrap without
+            # applying the override again or replacing their persisted state.
+            self.call([*self.compose, *up, "--no-recreate", *SEARCH_SERVICES])
+        else:
+            self.call([*self.compose, "--file", str(self.root / SEARCH_BOOTSTRAP), *up, *SEARCH_SERVICES])
+
+        cluster_uuid = self.search_cluster_uuid()
+        self.call([*self.compose, *up, *SEARCH_SERVICES])
+        if self.search_cluster_uuid() != cluster_uuid:
+            raise ValueError("Elasticsearch cluster UUID changed while applying normal configuration")
+        self.call([*self.compose, *up, "db", "redis"])
+        return cluster_uuid
+
     def restore(self, seed):
-        self.call([*self.compose, "up", "--detach", "--wait", *DATA_SERVICES])
+        cluster_uuid = self.start_data_services()
         self.oneoff(
             "server", "inv", "borg.restore", "--repo=" + CONTAINER_REPO, "--archive=" + seed["archive"], "--force"
         )
-        return {"restoration": "completed", "activation": "held"}
+        return {"restoration": "completed", "activation": "held", "elasticsearch_cluster_uuid": cluster_uuid}
 
     def prepare(self):
         self.oneoff("server", "inv", "prepare")
@@ -419,9 +456,16 @@ def main(argv=None):
     seed = seed_identity(args.seed)
     if workflow.call(["git", "rev-parse", "HEAD"], True) != args.release:
         raise ValueError("Requested release is not checked out")
-    for path in ("deploy/scripts/provision-from-seed", "recovery.yml", "django/core/settings/recovery.py"):
+    release_files = (
+        "deploy/scripts/provision-from-seed",
+        "recovery.yml",
+        SEARCH_BOOTSTRAP,
+        "django/core/settings/recovery.py",
+    )
+    for path in release_files:
         workflow.call(["git", "cat-file", "-e", "HEAD:" + path])
-    workflow.call(["git", "diff", "--quiet", "HEAD", "--", "Makefile", "recovery.yml", "deploy", "django"])
+    release_paths = ("Makefile", "base.yml", "staging.yml", "prod.yml", "recovery.yml", "deploy", "django")
+    workflow.call(["git", "diff", "--quiet", "HEAD", "--", *release_paths])
     filesystem_uuid = workflow.call(["findmnt", "--noheadings", "--output", "UUID", "--mountpoint", "/srv"], True)
     if not filesystem_uuid:
         raise ValueError("A mounted /srv filesystem is required")

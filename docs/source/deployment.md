@@ -71,6 +71,10 @@ What `make deploy` does (see the [preflight contract](../agents/deployment-prefl
     services with Docker Compose.
 5.  Runs container preparation via `docker compose exec server inv prepare`.
 
+Use the [seed provisioning workflow](../agents/seed-provisioning.md) to
+bootstrap Elasticsearch on a fresh staging or production target. Routine
+startup reuses the existing Elasticsearch cluster state.
+
 ## Redis socket readiness and recovery
 
 Compose uses `redis:8-alpine`. The Python `redis` package version is a client
