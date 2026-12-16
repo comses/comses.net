@@ -1,8 +1,9 @@
 import csv
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import chdir
 from tempfile import TemporaryDirectory
 from threading import Event
+from time import monotonic, sleep
 from unittest.mock import patch
 
 from core.tests.base import UserFactory
@@ -13,8 +14,10 @@ from django.db import connection, connections
 from django.test import TransactionTestCase
 from django.utils import timezone
 from requests.exceptions import Timeout
+from rest_framework.test import APIClient
 
 from library.doi import DOI_CLAIM_LEASE, DataCiteApi
+from library.metadata import CodeMetaConverter
 from library.models import Codebase, CodebaseRelease, DataCiteAction
 from library.tasks import schedule_mint_public_doi
 from library.tests.base import CodebaseFactory
@@ -84,6 +87,80 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
             self.release, "release_notes", "Edited during registration", DataCiteAction.CREATE_RELEASE_DOI
         )
         self.assertEqual(self.release.release_notes.raw, "Edited during registration")
+
+    def test_release_doi_finalization_waits_for_codebase_edit(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("Requires PostgreSQL row locks and lock diagnostics")
+
+        parent = self.release.codebase
+        snapshot_ready = Event()
+        resume_edit = Event()
+        registration_pid = Future()
+        convert_release = CodeMetaConverter.convert_release
+
+        def hold_snapshot(release):
+            snapshot = convert_release(release)
+            if release.pk == self.release.pk and not release.doi:
+                snapshot_ready.set()
+                self.assertTrue(resume_edit.wait(timeout=15))
+            return snapshot
+
+        def edit_codebase():
+            try:
+                client = APIClient()
+                client.force_authenticate(parent.submitter)
+                return client.patch(
+                    parent.get_absolute_url(),
+                    {"title": "Corrected title"},
+                    format="json",
+                    HTTP_ACCEPT="application/json",
+                )
+            finally:
+                connections.close_all()
+
+        def register(payload, url, doi):
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                registration_pid.set_result(cursor.fetchone()[0])
+            return doi
+
+        def mint_release_doi():
+            try:
+                return self.mint()
+            finally:
+                connections.close_all()
+
+        self.registry.public_doi.side_effect = register
+        with (
+            patch.object(CodeMetaConverter, "convert_release", side_effect=hold_snapshot),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            edit = pool.submit(edit_codebase)
+            try:
+                self.assertTrue(snapshot_ready.wait(timeout=10))
+                mint = pool.submit(mint_release_doi)
+                pid = registration_pid.result(timeout=10)
+                # Advance once PostgreSQL confirms finalization is blocked, or once
+                # an unlocked finalization has already committed its DOI.
+                deadline = monotonic() + 5
+                while not mint.done():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT pg_blocking_pids(%s)", [pid])
+                        if cursor.fetchone()[0]:
+                            break
+                    self.assertLess(monotonic(), deadline, "DOI finalization neither blocked nor completed")
+                    sleep(0.01)
+            finally:
+                resume_edit.set()
+            response = edit.result(timeout=10)
+            self.assertEqual(response.status_code, 200, response.data)
+            completed, ok = mint.result(timeout=10)
+
+        self.assertTrue(ok)
+        self.release.refresh_from_db()
+        self.assertEqual(self.release.doi, completed.doi)
+        self.assertEqual(self.release.codemeta_snapshot["@id"], f"https://doi.org/{completed.doi}")
+        self.assertEqual(self.release.codemeta_snapshot["name"], "Corrected title")
 
     def test_concurrent_concept_mints_leave_codebase_editable(self):
         parent = self.release.codebase

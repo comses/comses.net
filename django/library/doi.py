@@ -256,7 +256,12 @@ class DataCiteApi:
     @staticmethod
     @transaction.atomic
     def _finish_registration(target, claim, metadata_hash):
-        item = type(target).objects.select_for_update().get(pk=target.pk)
+        if isinstance(target, CodebaseRelease):
+            # Parent edits rebuild release snapshots under the same lock order.
+            codebase = Codebase.objects.select_for_update().get(pk=target.codebase_id)
+            item = codebase.releases.select_for_update().get(pk=target.pk)
+        else:
+            item = Codebase.objects.select_for_update().get(pk=target.pk)
         if item.doi and item.doi != claim.doi:
             raise ValueError(f"{type(item).__name__} {item.pk} already has a different DOI")
         if not item.doi:
