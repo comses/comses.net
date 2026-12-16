@@ -11,11 +11,12 @@ import yaml
 from core.tests.base import UserFactory
 from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import connections
+from django.db import connections, transaction
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from rest_framework.test import APIClient
 
+from library.fs import FileCategories
 from library.models import OS, Codebase
 from library.tasks import update_fs_release_metadata
 from library.tests.base import CodebaseFactory, ReleaseSetup
@@ -271,6 +272,75 @@ class PublishedMetadataEditTests(TestCase):
         self.assertFalse(self.release.is_published)
         self.assertFalse(api.aip_dir.exists())
         self.assertFalse(api.archivepath.exists())
+
+    def test_retry_after_publication_rollback_archives_current_submission(self):
+        api = self.release.get_fs_api()
+        publish_url = self.url + "publish/"
+        payload = {"versionNumber": self.release.version_number}
+        with transaction.atomic():
+            response = self.client.post(publish_url, payload, format="json", HTTP_ACCEPT="application/json")
+            self.assertEqual(response.status_code, 200, response.data)
+            self.assertTrue(api.aip_dir.is_dir())
+            transaction.set_rollback(True)
+
+        self.release.refresh_from_db()
+        self.assertFalse(self.release.is_published)
+        category = FileCategories.code
+        response = self.client.delete(api.get_absolute_url(category, "some_code_file.py"))
+        self.assertEqual(response.status_code, 202, response.data)
+        replacement = b"print('updated after failed publication')"
+        response = self.client.post(
+            api.get_originals_list_url(category),
+            {"file": SimpleUploadedFile("replacement.py", replacement)},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 202, response.data)
+
+        response = self.client.post(publish_url, payload, format="json", HTTP_ACCEPT="application/json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.release.refresh_from_db()
+        self.assertTrue(self.release.is_published)
+        bagit.Bag(str(api.aip_dir)).validate()
+        self.assertEqual((api.aip_contents_dir / "code/replacement.py").read_bytes(), replacement)
+        self.assertFalse((api.aip_contents_dir / "code/some_code_file.py").exists())
+        with ZipFile(api.archivepath) as archive:
+            self.assertEqual(archive.read("code/replacement.py"), replacement)
+            self.assertNotIn("code/some_code_file.py", archive.namelist())
+
+    def test_withdrawal_allows_editing_and_republishing_same_version(self):
+        doi = f"{settings.DATACITE_PREFIX}/withdrawn"
+        self.release.doi = doi
+        self.release.publish()
+        first_published_at = self.release.first_published_at
+        api = self.release.get_fs_api()
+        archive_before = api.archivepath.read_bytes()
+        upload_url = api.get_originals_list_url(FileCategories.docs)
+        extra_doc = b"# Documentation added after withdrawal"
+        response = self.client.post(upload_url, {"file": SimpleUploadedFile("extra.md", extra_doc)}, format="multipart")
+        self.assertEqual(response.status_code, 403, response.data)
+
+        self.release.unpublish()
+        response = self.client.post(upload_url, {"file": SimpleUploadedFile("extra.md", extra_doc)}, format="multipart")
+        self.assertEqual(response.status_code, 202, response.data)
+        update_fs_release_metadata.call_local(self.release.pk)
+        self.assertEqual(api.archivepath.read_bytes(), archive_before)
+
+        publish_url = self.url + "publish/"
+        response = self.client.post(
+            publish_url, {"versionNumber": "9.0.0"}, format="json", HTTP_ACCEPT="application/json"
+        )
+        self.assertEqual(response.status_code, 400, response.data)
+        version = self.release.version_number
+        response = self.client.post(
+            publish_url, {"versionNumber": version}, format="json", HTTP_ACCEPT="application/json"
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.release.refresh_from_db()
+        self.assertEqual(self.release.version_number, version)
+        self.assertEqual(self.release.doi, doi)
+        self.assertEqual(self.release.first_published_at, first_published_at)
+        with ZipFile(api.archivepath) as archive:
+            self.assertEqual(archive.read("docs/extra.md"), extra_doc)
 
     def test_full_editor_submission_preserves_assigned_doi(self):
         doi = f"{settings.DATACITE_PREFIX}/model.1"

@@ -562,16 +562,17 @@ class BaseCodebaseReleaseFsApi(ABC):
         return False
 
     def build_published_archive(self, force=False):
-        if self.aip_dir.exists():
-            if force:
-                self.rebuild_metadata()
-            elif not self.archivepath.exists():
-                self._publish_verified_archive(bagit.Bag(str(self.aip_dir)))
-            return
-        if self.archivepath.exists():
+        if not self.aip_dir.exists():
             raise FileNotFoundError(self.aip_dir)
+        if force:
+            self.rebuild_metadata()
+        elif not self.archivepath.exists():
+            self._publish_verified_archive(bagit.Bag(str(self.aip_dir)))
 
-        self.create_or_update_metadata_files(force=force)
+    def build_archive_from_submission(self):
+        # A failed transaction can leave these paths behind. Freeze the current SIP
+        # on every transition to published, including after an operator withdrawal.
+        self.create_or_update_metadata_files(force=True)
         # The draft already has a BagIt declaration. Do not re-bag a malformed submission.
         bag = bagit.Bag(str(self.sip_dir))
         bag.save(manifests=True)
@@ -733,6 +734,8 @@ class BaseCodebaseReleaseFsApi(ABC):
 
     def rebuild_metadata(self):
         written = self.create_or_update_metadata_files(force=True)
+        if not self.release.live:
+            return
         if not self.aip_dir.exists():
             if self.archivepath.exists():
                 raise FileNotFoundError(self.aip_dir)

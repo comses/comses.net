@@ -14,6 +14,7 @@ from django.db import connection, connections
 from django.test import TransactionTestCase
 from django.utils import timezone
 from requests.exceptions import Timeout
+from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 
 from library.doi import DOI_CLAIM_LEASE, DataCiteApi
@@ -272,6 +273,12 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
             schedule_mint_public_doi.call_local(self.release.pk)
         claim = self.release.datacite_logs.get()
         self.assertIsNone(CodebaseRelease.objects.get(pk=self.release.pk).doi)
+        with self.assertRaisesRegex(ValidationError, "pending DOI registration"):
+            self.release.unpublish()
+        self.release.refresh_from_db()
+        self.assertTrue(self.release.is_published)
+        self.assertEqual(self.release.codebase.latest_version_id, self.release.pk)
+
         result, ok = schedule_mint_public_doi.call_local(self.release.pk)
         self.assertTrue(ok)
         self.assertEqual(result.pk, claim.pk)
@@ -280,6 +287,11 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
         self.assertEqual(self.release.doi, claim.doi)
         self.registry.get_metadata.assert_called_once_with(claim.doi)
         self.registry.public_doi.assert_called_once()
+
+        self.release.unpublish()
+        self.release.refresh_from_db()
+        self.assertFalse(self.release.is_published)
+        self.assertEqual(self.release.doi, claim.doi)
 
     def test_expired_claim_reuses_doi_when_registry_has_no_record(self):
         self.registry.public_doi.side_effect = Timeout()

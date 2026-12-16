@@ -9,11 +9,11 @@ import re
 from string import Template
 import uuid
 import semver
-from datetime import timedelta
 from packaging.version import Version
 from abc import ABC
 from collections import defaultdict
 from datetime import date, timedelta
+from http import HTTPStatus
 
 from allauth.socialaccount.models import SocialAccount
 from django.conf import settings
@@ -2347,7 +2347,8 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
     def _publish(self):
         if not self.live:
             now = timezone.now()
-            self.first_published_at = now
+            if self.first_published_at is None:
+                self.first_published_at = now
             self.last_published_on = now
             self.status = self.Status.PUBLISHED
             codebase = self.codebase
@@ -2356,27 +2357,43 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             codebase.last_published_on = now
             if codebase.first_published_at is None:
                 codebase.first_published_at = now
-            # normally, rebuilding metadata is asynchronous and automatic but
-            # here we need to build it synchronously after setting everything
-            self.save(defer_fs=False)
-            # Build the archive only after replacing the minimal draft metadata.
-            self.get_fs_api().build_published_archive(force=True)
-            # and then rebuild the codebase metadata
+            # Save both snapshots before installing the archive for this publication.
+            self.save(rebuild_fs=False)
             codebase.save(rebuild_metadata=True, rebuild_release_metadata=False)
+            self.get_fs_api().build_archive_from_submission()
 
     @transaction.atomic
     def unpublish(self):
-        self.status = self.Status.UNPUBLISHED
-        self.last_published_on = None
-        self.first_published_at = None
-        self.save()
-        codebase = self.codebase
-        # if this is the only public release, unpublish the codebase as well
-        if not codebase.releases.filter(status=self.Status.PUBLISHED).exists():
+        """Withdraw a release from the Django shell."""
+        codebase = Codebase.objects.select_for_update().get(pk=self.codebase_id)
+        # DOI registration takes the same release lock before creating a claim.
+        self.refresh_from_db(from_queryset=CodebaseRelease.objects.select_for_update())
+        if self.datacite_logs.filter(
+            action=DataCiteAction.CREATE_RELEASE_DOI, http_status=HTTPStatus.PROCESSING
+        ).exists():
+            raise ValidationError(_("Resolve pending DOI registration before unpublishing this release."))
+
+        self.codebase = codebase
+        if self.status != self.Status.UNPUBLISHED:
+            self.status = self.Status.UNPUBLISHED
+            self.last_published_on = None
+            self.save(update_fields=["status", "last_published_on", "codemeta_snapshot", "last_modified"])
+        elif codebase.latest_version_id != self.pk:
+            return
+
+        latest_release = (
+            codebase.releases.public()
+            .order_by(models.F("last_published_on").desc(nulls_last=True), "-pk")
+            .first()
+        )
+        codebase.latest_version = latest_release
+        fields = ["latest_version", "codemeta_snapshot", "last_modified"]
+        if latest_release is None:
             codebase.live = False
             codebase.last_published_on = None
             codebase.first_published_at = None
-            codebase.save()
+            fields.extend(["live", "last_published_on", "first_published_at"])
+        codebase.save(update_fields=fields, rebuild_release_metadata=False)
 
     def possible_next_versions(self, minor_only=False):
         return SemanticVersion.possible_next_versions(self.version_number, minor_only)
@@ -2390,6 +2407,8 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
     def set_version_number(self, version_number):
         if self.is_published:
             raise ValidationError({"non_field_errors": ["You cannot set the version number on a published release."]})
+        if self.doi and self.first_published_at and version_number != self.version_number:
+            raise ValidationError({"version_number": ["You cannot change the version number of a release with a DOI."]})
         try:
             semver.parse(version_number)
         except ValueError:
@@ -2410,7 +2429,7 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         self.version_number = version_number
 
     @transaction.atomic
-    def save(self, rebuild_metadata=True, defer_fs=True, **kwargs):
+    def save(self, rebuild_metadata=True, defer_fs=True, *, rebuild_fs=True, **kwargs):
         """Save release metadata and refresh generated archive files after commit by default."""
         if not rebuild_metadata:
             return super().save(**kwargs)
@@ -2437,7 +2456,7 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         if creating:
             return super().save(update_fields=["codemeta_snapshot"])
         super().save(**kwargs)
-        if old_snapshot != self.codemeta_snapshot:
+        if rebuild_fs and old_snapshot != self.codemeta_snapshot:
             if defer_fs:
                 from .tasks import update_fs_release_metadata
 

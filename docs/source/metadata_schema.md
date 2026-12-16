@@ -105,9 +105,9 @@ All external inputs, including URLs and imported metadata, MUST be validated by 
 
 The release states are `draft`, `under_review`, `review_complete`, `published`, and `unpublished`. State transitions MUST be explicit, auditable, and safe to retry.
 
-A published release is an archival object. Its submitted file names and bytes MUST remain fixed, including source code, documentation, and data. Changes to the submitted payload require a new version. Authorized corrections to descriptive metadata or contributors MAY refresh the public record and generated package files. The ZIP digest can change when those generated files change. A published release DOI MUST continue to resolve to the metadata for that exact version.
+A published release is an archival object. Its submitted file names and bytes MUST remain fixed while it is published, including source code, documentation, and data. Authorized corrections to descriptive metadata or contributors MAY refresh the public record and generated package files. The ZIP digest can change when those generated files change. A published release DOI MUST continue to resolve to the metadata for that exact version.
 
-Unpublishing changes public visibility; it does not authorize destructive rewriting of the formerly published record or reuse of its DOI or version.
+An operator may unpublish a release in the Django shell to let its submitter edit the files on the same version. Republishing MUST build the archive from the current submission. A DOI assigned to the release stays with that version.
 
 (metadata-draft-inheritance)=
 ## Draft inheritance

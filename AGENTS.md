@@ -23,7 +23,7 @@ General approach:
 
 This platform manages scientific software artifacts and publication metadata. The following are non-negotiable:
 
-- Freeze submitted files at publication, including source code and documentation. Changes to those files require a new version.
+- Freeze submitted files while a release is published. File changes require a new version unless an operator unpublishes the release in the Django shell. Republishing freezes the current submitted files.
 - Authorized descriptive metadata corrections may refresh generated files in the published package. Preserve the submitted file set and each file’s bytes.
 - DOI assignment is version-specific and must not be changed retroactively
 - Citation metadata must remain accurate and identify the same published version after corrections
