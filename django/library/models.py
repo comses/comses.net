@@ -2289,12 +2289,14 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         return self.get_fs_api().create_or_update_codemeta(force=force)
 
     def get_fs_api(
-        self, mimetype_mismatch_message_level=MessageLevels.error
+        self, mimetype_mismatch_message_level=MessageLevels.error, *, initialize=True
     ) -> CodebaseReleaseFsApi | ImportedCodebaseReleaseFsApi:
         """Factory method to return the appropriate filesystem API for this release."""
         if self.is_imported:
-            return ImportedCodebaseReleaseFsApi.initialize(self)
-        return CodebaseReleaseFsApi.initialize(self, mimetype_mismatch_message_level=mimetype_mismatch_message_level)
+            factory = ImportedCodebaseReleaseFsApi.initialize if initialize else ImportedCodebaseReleaseFsApi
+            return factory(self)
+        factory = CodebaseReleaseFsApi.initialize if initialize else CodebaseReleaseFsApi
+        return factory(self, mimetype_mismatch_message_level=mimetype_mismatch_message_level)
 
     def add_contributor(
         self,

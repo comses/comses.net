@@ -1,6 +1,7 @@
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
+from io import StringIO
 from threading import Barrier
 from unittest.mock import patch
 from uuid import uuid4
@@ -11,6 +12,8 @@ import yaml
 from core.tests.base import UserFactory
 from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.db import connections, transaction
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
@@ -232,6 +235,74 @@ class PublishedMetadataEditTests(TestCase):
         with ZipFile(api.archivepath) as archive:
             self.assertEqual(json.loads(archive.read("codemeta.json"))["name"], "Corrected title")
             self.assertEqual(archive.read("code/some_code_file.py"), original)
+
+    def test_reconcile_aip_repairs_only_verified_generated_manifest_entries(self):
+        api = self.release.get_fs_api()
+        with patch.object(type(api), "create_or_update_citation_cff", return_value=False):
+            self.release.publish()
+        saved = bagit.Bag(str(api.aip_dir)).payload_entries()
+        self.assertNotIn("data/CITATION.cff", saved)
+
+        self.parent.title = "Updated using the legacy metadata workflow"
+        self.parent.save()
+        self.release.refresh_from_db()
+        (api.aip_contents_dir / "codemeta.json").write_text(self.release.codemeta_json_str)
+        (api.aip_contents_dir / "CITATION.cff").write_text(self.release.cff_yaml_str)
+        self.assertTrue(api.build_archive_at_dest(api.archivepath))
+        before = {p.relative_to(api.aip_dir): p.read_bytes() for p in api.aip_dir.rglob("*") if p.is_file()}
+        old_zip = api.archivepath.read_bytes()
+
+        audit = StringIO()
+        call_command("reconcile_aip_manifests", release_id=[self.release.pk], stdout=audit)
+        report = json.loads(audit.getvalue())
+        self.assertEqual(report["status"], "repairable")
+        self.assertCountEqual(report["entries"], ["data/codemeta.json", "data/CITATION.cff"])
+        self.assertEqual(
+            {p.relative_to(api.aip_dir): p.read_bytes() for p in api.aip_dir.rglob("*") if p.is_file()}, before
+        )
+
+        result = StringIO()
+        call_command("reconcile_aip_manifests", release_id=[self.release.pk], apply=True, stdout=result)
+        self.assertEqual(json.loads(result.getvalue())["status"], "repaired")
+        repaired = bagit.Bag(str(api.aip_dir))
+        self.assertTrue(repaired.validate())
+        for name in ("data/code/some_code_file.py", "data/docs/some_doc_file.md", "data/LICENSE"):
+            self.assertEqual(repaired.payload_entries()[name], saved[name])
+        for path, content in before.items():
+            if path.parts[0] == "data":
+                self.assertEqual((api.aip_dir / path).read_bytes(), content)
+        self.assertEqual(api.archivepath.read_bytes(), old_zip)
+
+        retry = StringIO()
+        call_command("reconcile_aip_manifests", release_id=[self.release.pk], apply=True, stdout=retry)
+        self.assertEqual(json.loads(retry.getvalue())["status"], "valid")
+
+    def test_reconcile_aip_refuses_submitted_damage_and_unverified_metadata(self):
+        self.release.publish()
+        api = self.release.get_fs_api()
+        self.parent.title = "Updated using the legacy metadata workflow"
+        self.parent.save()
+        self.release.refresh_from_db()
+        (api.aip_contents_dir / "codemeta.json").write_text(self.release.codemeta_json_str)
+        old_zip = api.archivepath.read_bytes()
+
+        for name in ("code/some_code_file.py", "CITATION.cff"):
+            file = api.aip_contents_dir / name
+            original = file.read_bytes()
+            file.write_bytes(b"X" * len(original))
+            before = {p.relative_to(api.aip_dir): p.read_bytes() for p in api.aip_dir.rglob("*") if p.is_file()}
+            with self.subTest(path=name):
+                report = StringIO()
+                with self.assertRaises(CommandError):
+                    call_command("reconcile_aip_manifests", release_id=[self.release.pk], apply=True, stdout=report)
+                record = json.loads(report.getvalue())
+                self.assertEqual(record["status"], "blocked")
+                self.assertTrue(any(name in issue for issue in record["issues"]))
+                self.assertEqual(
+                    {p.relative_to(api.aip_dir): p.read_bytes() for p in api.aip_dir.rglob("*") if p.is_file()}, before
+                )
+                self.assertEqual(api.archivepath.read_bytes(), old_zip)
+            file.write_bytes(original)
 
     def test_candidate_zip_checksum_failure_preserves_published_package(self):
         self.release.publish()

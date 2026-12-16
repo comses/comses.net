@@ -677,6 +677,79 @@ class BaseCodebaseReleaseFsApi(ABC):
         if remaining:
             raise bagit.BagValidationError(f"Missing ZIP member: {next(iter(remaining))}")
 
+    def _install_aip(self, snapshot, rollback):
+        if self.aip_dir.exists():
+            previous = self.aip_dir.rename(snapshot.parent / "previous-aip")
+            rollback.callback(previous.rename, self.aip_dir)
+        snapshot.rename(self.aip_dir)
+        rollback.callback(self.aip_dir.rename, snapshot)
+
+    def _inspect_legacy_aip(self, path):
+        if path.is_symlink() or any(entry.is_symlink() for entry in path.rglob("*")):
+            raise bagit.BagValidationError("AIP contains a symbolic link")
+        bag = bagit.Bag(str(path))
+        try:
+            bag.validate()
+            return bag, []
+        except bagit.BagValidationError as original_error:
+            generated_files = {
+                "data/codemeta.json": lambda: self.codemeta_contents,
+                "data/CITATION.cff": lambda: self.cff_contents,
+                "data/LICENSE": lambda: self.release.license_text,
+            }
+            saved = self._payload_checksums(bag)
+            if not saved.keys() - generated_files.keys():
+                raise bagit.BagValidationError("AIP has no saved submitted-file checksums") from original_error
+
+            changes = []
+            for name, render in generated_files.items():
+                file = path / name
+                if not file.is_file():
+                    continue
+                with file.open("rb") as stream:
+                    checksums = self._checksums(stream, bag.algorithms)
+                if saved.get(name) == checksums:
+                    continue
+                try:
+                    generated = render().encode("utf-8")
+                except Exception as exc:
+                    raise bagit.BagValidationError(f"Could not verify generated metadata: {name}") from exc
+                if generated and checksums == {
+                    algorithm: hashlib.new(algorithm, generated).hexdigest() for algorithm in bag.algorithms
+                }:
+                    bag.entries[name] = checksums
+                    changes.append(name)
+
+            # Legacy metadata writes also left the payload size summary stale.
+            # Ignore it in memory while checking inventory, saved hashes and tags.
+            bag.info.pop("Payload-Oxum", None)
+            bag.validate()
+            if not changes:
+                raise original_error
+            return bag, changes
+
+    def reconcile_aip_manifests(self, *, apply=False):
+        """Audit legacy metadata entries and optionally repair the verified AIP."""
+        _, changes = self._inspect_legacy_aip(self.aip_dir)
+        if not apply or not changes:
+            return changes
+
+        with TemporaryDirectory(dir=self.rootdir) as staging:
+            snapshot = Path(staging) / "aip"
+            shutil.copytree(self.aip_dir, snapshot, symlinks=True)
+            bag, changes = self._inspect_legacy_aip(snapshot)
+            if not changes:
+                return changes
+            expected = self._payload_checksums(bag)
+            bag.save(manifests=True)
+            if self._payload_checksums(bag) != expected:
+                raise bagit.BagValidationError("Repaired manifest differs from the verified payload")
+            bag.validate()
+            with ExitStack() as rollback:
+                self._install_aip(snapshot, rollback)
+                rollback.pop_all()
+        return changes
+
     def _publish_verified_archive(self, bag, generated=()):
         # Capture the trusted checksums before regenerating any manifest.
         bag.validate()
@@ -712,11 +785,7 @@ class BaseCodebaseReleaseFsApi(ABC):
 
             with ExitStack() as rollback:
                 if snapshot != self.aip_dir:
-                    if self.aip_dir.exists():
-                        previous = self.aip_dir.rename(staging / "previous-aip")
-                        rollback.callback(previous.rename, self.aip_dir)
-                    snapshot.rename(self.aip_dir)
-                    rollback.callback(self.aip_dir.rename, snapshot)
+                    self._install_aip(snapshot, rollback)
                 archive.replace(self.archivepath)
                 rollback.pop_all()
 
