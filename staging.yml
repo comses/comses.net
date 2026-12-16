@@ -57,6 +57,7 @@ services:
         bind:
           create_host_path: false
   vite:
+    profiles: [assets]
     build:
       context: ./frontend
       target: build
@@ -130,10 +131,6 @@ services:
     ports:
       - "127.0.0.1:9191:9191" # uWSGI stats server
     depends_on:
-      vite:
-        condition: service_completed_successfully
-      elasticsearch:
-        condition: service_healthy
       es02:
         condition: service_started
 volumes:

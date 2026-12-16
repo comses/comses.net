@@ -16,6 +16,9 @@ services:
     environment:
       NODE_ENV: "development"
   server:
+    depends_on:
+      vite:
+        condition: service_started
     build:
       args:
         UBUNTU_MIRROR: "${UBUNTU_MIRROR}"

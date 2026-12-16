@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FAKE_DOCKER = ROOT / "deploy/tests/fixtures/fake_docker.py"
 FAKE_NOOP = ROOT / "deploy/tests/fixtures/fake_noop.py"
 FAKE_PREFLIGHT = ROOT / "deploy/tests/fixtures/fake_storage_preflight.py"
+BUILD_VITE = ["run", "--rm", "--no-deps", "--interactive=false", "--no-tty", "vite"]
 
 
 class MakefileContractTests(unittest.TestCase):
@@ -106,6 +107,7 @@ class MakefileContractTests(unittest.TestCase):
         for name in (
             "DOCKER_BUILD_FLAGS",
             "FAKE_RENDER_FAIL",
+            "FAKE_VITE_FAIL",
             "FAKE_REDIS_RUNNING",
             "FAKE_REDIS_SAVE_FAIL",
             "FAKE_REDIS_SAVE_RESPONSE",
@@ -171,15 +173,18 @@ class MakefileContractTests(unittest.TestCase):
                         files += ["-f", "staging.yml", "-f", "prod.yml"]
                     else:
                         files += ["-f", f"{deployment}.yml"]
+                    asset_profile = ["--profile", "assets"] if deployment in ("staging", "prod") else []
                     expected = [
-                        files + ["config"],
-                        ["build", "--pull", "--parallel"],
+                        files + asset_profile + ["config"],
+                        [*asset_profile, "build", "--pull", "--parallel"],
                         ["pull", "-q", "db", "redis", "elasticsearch"],
                     ]
                     if deployment != "dev":
                         expected.append(["pull", "-q", "nginx"])
+                    expected.append({"event": "ownership"})
+                    if asset_profile:
+                        expected.append(BUILD_VITE)
                     expected += [
-                        {"event": "ownership"},
                         ["up", "-d", "--quiet-pull"],
                         ["exec", "server", "inv", "prepare"],
                     ]
@@ -188,6 +193,11 @@ class MakefileContractTests(unittest.TestCase):
                         list(self.secrets.glob("borg_replication_*")),
                         "application recreated retired Borg push secrets",
                     )
+
+    def test_failed_vite_build_blocks_runtime_start(self):
+        result, records = self.run_make("deploy", "prod", environment={"FAKE_VITE_FAIL": "1"}, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.assert_compose_prefix(records)[-1], BUILD_VITE)
 
     def test_deploy_pins_configuration_despite_discovery_overrides(self):
         (self.project / "docker-compose.override.yml").write_text(
@@ -201,7 +211,7 @@ class MakefileContractTests(unittest.TestCase):
         render = next(command for command in commands if "config" in command)
         self.assertEqual(
             render,
-            ["-f", "base.yml", "-f", "staging.yml", "-f", "prod.yml", "config"],
+            ["-f", "base.yml", "-f", "staging.yml", "-f", "prod.yml", "--profile", "assets", "config"],
         )
 
     def test_failed_render_preserves_previous_configuration(self):
@@ -334,7 +344,7 @@ class MakefileContractTests(unittest.TestCase):
         result, records = self.run_make("deploy", "prod", environment={"FAKE_PREFLIGHT_FAIL_ON": "2"}, check=False)
         self.assertNotEqual(result.returncode, 0)
         commands = self.assert_compose_prefix(records)
-        self.assertIn(["build", "--pull", "--parallel"], commands)
+        self.assertIn(["--profile", "assets", "build", "--pull", "--parallel"], commands)
         self.assertNotIn(["up", "-d", "--quiet-pull"], commands)
         self.assertEqual(commands[-1], {"event": "ownership"})
 

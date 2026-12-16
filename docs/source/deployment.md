@@ -67,8 +67,9 @@ What `make deploy` does (see the [preflight contract](../agents/deployment-prefl
     `docker-compose.yml` from selected environment files.
 2.  Builds images and ensures generated secrets/config files exist.
 3.  Pulls base services (and nginx for non-dev environments).
-4.  Rechecks the generated configuration, storage and ownership, then starts
-    services with Docker Compose.
+4.  Rechecks the generated configuration, storage and ownership. In staging
+    and production, runs Vite as a one-off asset build. Starts services only
+    after that build succeeds.
 5.  Runs container preparation via `docker compose exec server inv prepare`.
 
 Use the [seed provisioning workflow](../agents/seed-provisioning.md) to

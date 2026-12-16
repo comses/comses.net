@@ -48,8 +48,9 @@ Failures identify the invariant and relevant storage paths, not credential value
 3. The normal application build renders Compose into a private (`0600`) temporary
    file, replaces `docker-compose.yml` only on success, and builds/pulls images.
    Failed rendering preserves the previous configuration for operational commands.
-4. Preflight repeats against the **generated** `docker-compose.yml` immediately
-   before `up`; newly conflicting owners or changed storage block service startup.
+4. Preflight repeats against the **generated** `docker-compose.yml`. Newly
+   conflicting owners or changed storage block service startup. In staging and
+   production, a one-off Vite asset build must then succeed before `up`.
 5. The normal preparation and infrastructure postflight run, followed by QA.
 
 Overlay selection is shared. The early check renders configuration in memory;

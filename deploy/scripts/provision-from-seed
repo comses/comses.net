@@ -220,7 +220,7 @@ class Provisioner:
         )
 
     def images(self, services=None):
-        config = json.loads(self.call([*self.compose, "config", "--format", "json"], True))
+        config = json.loads(self.call([*self.compose, "--profile", "assets", "config", "--format", "json"], True))
         images = {}
         for service in services or ("server", "vite", *DATA_SERVICES):
             tag = config["services"][service]["image"]

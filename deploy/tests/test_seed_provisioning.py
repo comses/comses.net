@@ -238,6 +238,8 @@ class SeedProvisioningTests(unittest.TestCase):
 
                 runtime = services()
                 bootstrap = services("-f", "recovery.yml", "-f", workflow.SEARCH_BOOTSTRAP)
+                self.assertNotIn("vite", runtime)
+                self.assertIn("vite", services("--profile", "assets"))
                 self.assertIn("server", runtime["nginx"]["depends_on"])
                 dependencies = runtime["server"]["depends_on"]
                 self.assertEqual(dependencies["elasticsearch"]["condition"], "service_healthy")

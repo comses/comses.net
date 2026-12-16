@@ -33,7 +33,7 @@ def compose_command(arguments):
     if not arguments or arguments[0] != "compose":
         return arguments
     index = 1
-    options_with_values = {"--project-directory", "--project-name", "-f", "-p"}
+    options_with_values = {"--project-directory", "--project-name", "--profile", "-f", "-p"}
     while index < len(arguments) and arguments[index] in options_with_values:
         index += 2
     return arguments[index:]
@@ -81,6 +81,9 @@ if "config" in command:
     print("services: {}")
     if os.environ.get("FAKE_RENDER_FAIL"):
         raise SystemExit(23)
+elif command[:1] == ["run"] and command[-1:] == ["vite"]:
+    if os.environ.get("FAKE_VITE_FAIL"):
+        raise SystemExit(26)
 elif command[:4] == ["ps", "--status", "running", "--services"]:
     count = increment(os.environ["FAKE_DOCKER_PS_COUNT"])
     if count == 1 and os.environ.get("FAKE_REDIS_RUNNING", "1") == "1":
