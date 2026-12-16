@@ -107,11 +107,13 @@ class GitHubReleaseImporterTests(TransactionTestCase):
         self.sync_state = ImportedReleaseSyncState.for_github_release(self.remote, self.payload["release"])
 
     @staticmethod
-    def mock_archive(download, contents=b"original"):
+    def mock_archive(download, contents=b"original", *, citation=None):
         stream = BytesIO()
         with ZipFile(stream, "w") as archive:
             archive.writestr("project/model.py", contents)
             archive.writestr("project/guide.md", contents)
+            if citation is not None:
+                archive.writestr("project/CITATION.cff", citation)
         response = download.return_value.__enter__.return_value
         response.headers = {}
         response.iter_content.return_value = [stream.getvalue()]
@@ -155,7 +157,11 @@ class GitHubReleaseImporterTests(TransactionTestCase):
             "name": "test-repo",
             "full_name": "testuser/test-repo",
         }
-        self.mock_archive(mock_download)
+        citation = (
+            b"cff-version: 1.2.0\nmessage: Cite the original project.\n"
+            b"title: Original project\nauthors:\n  - family-names: Original author\n"
+        )
+        self.mock_archive(mock_download, citation=citation)
 
         # import a new release
         importer = self.create_importer("12345")
@@ -168,6 +174,30 @@ class GitHubReleaseImporterTests(TransactionTestCase):
         self.assertEqual(release.imported_release_sync_state.github_release_id, "12345")
         self.assertEqual(release.submitter, self.codebase.submitter)
         mock_download.assert_called_once()
+
+        release.license, _ = License.objects.get_or_create(name="MIT")
+        release.os = "linux"
+        language, _ = ProgrammingLanguage.objects.get_or_create(name="Python")
+        ReleaseLanguage.objects.create(release=release, programming_language=language)
+        release.save()
+        api = release.get_fs_api()
+        editor = APIClient()
+        editor.force_authenticate(self.user)
+        with patch("library.metadata.CitationFileFormatConverter.convert_release") as convert_cff:
+            response = editor.post(
+                release.get_absolute_url() + "publish/",
+                {"version_number": release.version_number},
+                format="json",
+                HTTP_ACCEPT="application/json",
+            )
+            self.assertEqual(response.status_code, 200, response.data)
+            release.refresh_from_db()
+            release.get_fs_api().rebuild_metadata()
+            convert_cff.assert_not_called()
+        self.assertEqual((api.sip_contents_dir / "CITATION.cff").read_bytes(), citation)
+        self.assertEqual((api.aip_contents_dir / "CITATION.cff").read_bytes(), citation)
+        with ZipFile(api.archivepath) as archive:
+            self.assertEqual(archive.read("CITATION.cff"), citation)
 
     @patch("library.github_integration.GitHubApi.get_user_installation_access_token", return_value="token")
     @patch("library.fs.requests.get")

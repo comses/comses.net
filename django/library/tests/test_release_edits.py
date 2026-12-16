@@ -98,6 +98,55 @@ class PublishedMetadataEditTests(TestCase):
         self.client.force_authenticate(None)
         self.assertIn(self.client.get(self.url, HTTP_ACCEPT="application/ld+json").status_code, (403, 404))
 
+    def test_publication_without_generated_cff_schedules_retry_after_commit(self):
+        with (
+            patch("library.metadata.CitationFileFormatConverter.convert_release", side_effect=ValueError("CFF failed")),
+            patch("library.tasks.update_fs_release_metadata") as retry,
+            self.assertLogs("library.fs", level="ERROR") as logs,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            response = self.client.post(
+                self.url + "publish/",
+                {"versionNumber": self.release.version_number},
+                format="json",
+                HTTP_ACCEPT="application/json",
+            )
+            self.assertEqual(response.status_code, 200, response.data)
+            retry.assert_not_called()
+        retry.assert_called_once_with(self.release.pk)
+        self.assertIn(f"Could not generate CITATION.cff for release {self.release.pk}", logs.output[0])
+        self.release.refresh_from_db()
+        self.assertTrue(self.release.is_published)
+        api = self.release.get_fs_api()
+        with ZipFile(api.archivepath) as archive:
+            self.assertNotIn("CITATION.cff", archive.namelist())
+            self.assertEqual(json.loads(archive.read("codemeta.json")), self.release.codemeta_snapshot)
+
+        update_fs_release_metadata.call_local(self.release.pk)
+        with ZipFile(api.archivepath) as archive:
+            self.assertEqual(yaml.safe_load(archive.read("CITATION.cff"))["version"], self.release.version_number)
+        self.assertFalse((api.sip_contents_dir / "CITATION.cff").exists())
+
+    def test_metadata_refresh_omits_stale_generated_cff_until_retry_succeeds(self):
+        self.release.publish()
+        api = self.release.get_fs_api()
+        self.parent.title = "Corrected citation title"
+        self.parent.save()
+        with (
+            patch("library.metadata.CitationFileFormatConverter.convert_release", side_effect=ValueError("CFF failed")),
+            self.assertLogs("library.fs", level="ERROR"),
+            self.assertRaisesRegex(RuntimeError, "CITATION.cff generation failed"),
+        ):
+            update_fs_release_metadata.call_local(self.release.pk)
+        with ZipFile(api.archivepath) as archive:
+            self.assertNotIn("CITATION.cff", archive.namelist())
+            self.assertEqual(json.loads(archive.read("codemeta.json"))["name"], "Corrected citation title")
+        self.assertTrue(bagit.Bag(str(api.aip_dir)).validate())
+
+        update_fs_release_metadata.call_local(self.release.pk)
+        with ZipFile(api.archivepath) as archive:
+            self.assertEqual(yaml.safe_load(archive.read("CITATION.cff"))["title"], "Corrected citation title")
+
     def test_failed_refresh_rejects_a_snapshot_from_a_different_release(self):
         self.release.publish()
         wrong_record = {**self.release.codemeta_snapshot, "@id": "https://example.org/other-release"}
@@ -238,7 +287,10 @@ class PublishedMetadataEditTests(TestCase):
 
     def test_reconcile_aip_repairs_only_verified_generated_manifest_entries(self):
         api = self.release.get_fs_api()
-        with patch.object(type(api), "create_or_update_citation_cff", return_value=False):
+        with (
+            patch("library.metadata.CitationFileFormatConverter.convert_release", side_effect=ValueError("CFF failed")),
+            self.assertLogs("library.fs", level="ERROR"),
+        ):
             self.release.publish()
         saved = bagit.Bag(str(api.aip_dir)).payload_entries()
         self.assertNotIn("data/CITATION.cff", saved)

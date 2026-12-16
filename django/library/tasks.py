@@ -139,42 +139,24 @@ def push_all_releases_to_github(codebase_id: int, remote_id: int):
 
 
 @db_task(retries=1, retry_delay=30)
-@transaction.atomic
 def update_fs_release_metadata(release_id: int):
     logger.info("Starting metadata rebuild task release_id=%s", release_id)
     try:
-        release = CodebaseRelease.objects.select_for_update().get(id=release_id)
-    except CodebaseRelease.DoesNotExist:
-        logger.warning("Skipping metadata rebuild for missing CodebaseRelease id=%s", release_id)
-        return
-    codebase = release.codebase
-    try:
-        fs_api = release.get_fs_api()
-        fs_api.rebuild_metadata()
-        logger.info(
-            "Completed metadata rebuild task release_id=%s codebase_id=%s version=%s",
-            release_id,
-            codebase.id,
-            release.version_number,
-        )
+        with transaction.atomic():
+            release = CodebaseRelease.objects.select_for_update().filter(id=release_id).first()
+            if release is None:
+                logger.warning("Skipping metadata rebuild for missing CodebaseRelease id=%s", release_id)
+                return
+            cff_failed = release.get_fs_api().rebuild_metadata()
+            if release.is_published and getattr(release, "git_ref_sync_state", None):
+                transaction.on_commit(lambda: update_local_repo_release_branch(release_id))
     except Exception:
-        logger.exception(
-            "Metadata rebuild task failed release_id=%s codebase_id=%s version=%s",
-            release_id,
-            codebase.id,
-            release.version_number,
-        )
+        logger.exception("Metadata rebuild task failed release_id=%s", release_id)
         raise
-    # if the release is published and there is a git ref sync state for this release, update it with
-    # a new commit
-    if release.is_published and getattr(release, "git_ref_sync_state", None):
-        logger.info(
-            "Queueing release branch update after metadata rebuild release_id=%s codebase_id=%s version=%s",
-            release_id,
-            codebase.id,
-            release.version_number,
-        )
-        transaction.on_commit(lambda: update_local_repo_release_branch(release_id))
+    # Retry the optional export after saving the required archive and queuing its mirror update.
+    if cff_failed:
+        raise RuntimeError(f"CITATION.cff generation failed for release {release_id}")
+    logger.info("Completed metadata rebuild task release_id=%s", release_id)
 
 
 @on_commit_task()

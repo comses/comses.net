@@ -95,14 +95,14 @@ class ArchiveExtractorTestCase(TestCase):
 
     def test_unpublished_releases_skip_citation_cff(self):
         fs_api = self.codebase_release.get_fs_api()
-        for status in CodebaseRelease.Status:
-            if status == CodebaseRelease.Status.PUBLISHED:
-                continue
-            self.codebase_release.status = status
-            for force in (False, True):
-                with self.subTest(status=status, force=force), self.assertNoLogs("library.fs", level="ERROR"):
-                    self.assertFalse(fs_api.create_or_update_citation_cff(force=force))
-                    self.assertFalse(fs_api.cff_path.exists())
+        with patch.object(CodebaseRelease, "cff_yaml_str", new_callable=PropertyMock) as cff:
+            for status in CodebaseRelease.Status:
+                if status != CodebaseRelease.Status.PUBLISHED:
+                    self.codebase_release.status = status
+                    with self.subTest(status=status):
+                        self.assertFalse(fs_api.rebuild_metadata())
+                        self.assertFalse((fs_api.sip_contents_dir / "CITATION.cff").exists())
+            cff.assert_not_called()
 
     def test_review_archive_without_citation_cff(self):
         fs_api = self.codebase_release.get_fs_api()
@@ -161,19 +161,25 @@ class GitRepoApiTestCase(TestCase):
         self.assertTrue(cff["authors"])
         self.assertEqual(cff["version"], "1.0.0")
 
-    def test_existing_citation_cff_skips_conversion_unless_forced(self):
+    def test_archive_recovery_reuses_citation_cff_unless_forced(self):
         update_release_from_sample(self.release_1, self.release_1_dir, version_number="1.0.0")
         self.release_1.publish()
         fs_api = self.release_1.get_fs_api()
-        original = fs_api.cff_path.read_text()
-        updated = original + "\n# regenerated\n"
-        with patch.object(CodebaseRelease, "cff_yaml_str", new_callable=PropertyMock, return_value=updated) as cff:
-            self.assertIs(fs_api.create_or_update_citation_cff(), False)
+        cff_file = fs_api.aip_contents_dir / "CITATION.cff"
+        original = cff_file.read_bytes()
+        updated = original + b"\n# regenerated\n"
+        fs_api.archivepath.unlink()
+        with patch.object(
+            CodebaseRelease, "cff_yaml_str", new_callable=PropertyMock, return_value=updated.decode()
+        ) as cff:
+            fs_api.build_published_archive()
             cff.assert_not_called()
-            self.assertEqual(fs_api.cff_path.read_text(), original)
-            self.assertIs(fs_api.create_or_update_citation_cff(force=True), True)
+            with ZipFile(fs_api.archivepath) as archive:
+                self.assertEqual(archive.read("CITATION.cff"), original)
+            fs_api.build_published_archive(force=True)
             cff.assert_called_once_with()
-            self.assertEqual(fs_api.cff_path.read_text(), updated)
+            with ZipFile(fs_api.archivepath) as archive:
+                self.assertEqual(archive.read("CITATION.cff"), updated)
 
     def test_imported_metadata_writers_return_creation_status(self):
         update_release_from_sample(self.release_1, self.release_1_dir, version_number="1.0.0")
@@ -184,7 +190,6 @@ class GitRepoApiTestCase(TestCase):
         fs_api = self.release_1.get_fs_api()
         for method, path in (
             (fs_api.create_or_update_codemeta, fs_api.codemeta_path),
-            (fs_api.create_or_update_citation_cff, fs_api.cff_path),
             (fs_api.create_or_update_license, fs_api.license_path),
         ):
             with self.subTest(file=path.name):

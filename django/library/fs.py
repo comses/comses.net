@@ -359,6 +359,9 @@ class BaseCodebaseReleaseFsApi(ABC):
     Base interface to maintain files associated with a codebase release
     """
 
+    CFF_NAME = "CITATION.cff"
+    GENERATED_CFF_TAG = "CoMSES-Generated-CFF"
+
     def __init__(
         self,
         codebase_release,
@@ -419,10 +422,6 @@ class BaseCodebaseReleaseFsApi(ABC):
     @property
     def cff_contents(self) -> str:
         return self.release.cff_yaml_str
-
-    @property
-    def cff_path(self):
-        return self.sip_contents_dir.joinpath("CITATION.cff")
 
     @property
     def license_path(self):
@@ -531,25 +530,6 @@ class BaseCodebaseReleaseFsApi(ABC):
             return True
         return False
 
-    def create_or_update_citation_cff(self, force=False):
-        """
-        Returns True if a CITATION.cff file was created, False otherwise.
-        Unpublished releases have minimal CodeMeta without the authors required by CFF.
-        """
-        if not self.release.live:
-            return False
-        path = self.cff_path
-        if path.exists() and not force:
-            return False
-        try:
-            cff_contents = self.cff_contents
-        except Exception as e:
-            logger.exception(f"error generating CITATION.cff for release {self.release}: {e}")
-            return False
-        with path.open(mode="w", encoding="utf-8") as cff_out:
-            cff_out.write(cff_contents)
-        return True
-
     def create_or_update_license(self, force=False):
         """
         Returns True if a LICENSE file was created, False otherwise
@@ -570,17 +550,17 @@ class BaseCodebaseReleaseFsApi(ABC):
             self._publish_verified_archive(bagit.Bag(str(self.aip_dir)))
 
     def build_archive_from_submission(self):
+        """Freeze the current submission and report whether CFF needs a retry."""
         # A failed transaction can leave these paths behind. Freeze the current SIP
         # on every transition to published, including after an operator withdrawal.
         self.create_or_update_metadata_files(force=True)
         # The draft already has a BagIt declaration. Do not re-bag a malformed submission.
         bag = bagit.Bag(str(self.sip_dir))
         bag.save(manifests=True)
-        self._publish_verified_archive(bag)
+        return self._publish_archive_with_citation(bag)
 
     def build_review_archive(self):
         self.create_or_update_codemeta(force=True)
-        self.create_or_update_citation_cff(force=True)
         self.create_or_update_license(force=True)
         shutil.make_archive(
             str(self.review_archivepath.with_suffix("")),
@@ -694,7 +674,7 @@ class BaseCodebaseReleaseFsApi(ABC):
         except bagit.BagValidationError as original_error:
             generated_files = {
                 "data/codemeta.json": lambda: self.codemeta_contents,
-                "data/CITATION.cff": lambda: self.cff_contents,
+                f"data/{self.CFF_NAME}": lambda: self.cff_contents,
                 "data/LICENSE": lambda: self.release.license_text,
             }
             saved = self._payload_checksums(bag)
@@ -750,7 +730,26 @@ class BaseCodebaseReleaseFsApi(ABC):
                 rollback.pop_all()
         return changes
 
-    def _publish_verified_archive(self, bag, generated=()):
+    def _publish_archive_with_citation(self, bag, generated=()):
+        """Publish required metadata and report whether optional CFF generation failed."""
+        cff_entry = f"data/{self.CFF_NAME}"
+        has_generated_cff = bag.info.get(self.GENERATED_CFF_TAG) == "true"
+        if not has_generated_cff and any(path.casefold() == cff_entry.casefold() for path in bag.payload_entries()):
+            self._publish_verified_archive(bag, generated)
+            return False
+
+        with TemporaryDirectory(dir=self.rootdir) as staging:
+            cff = Path(staging) / self.CFF_NAME
+            try:
+                cff.write_text(self.cff_contents, encoding="utf-8")
+            except Exception:
+                logger.exception("Could not generate CITATION.cff for release %s", self.release_id)
+                self._publish_verified_archive(bag, generated, remove_generated_cff=has_generated_cff)
+                return True
+            self._publish_verified_archive(bag, (*generated, cff))
+        return False
+
+    def _publish_verified_archive(self, bag, generated=(), *, remove_generated_cff=False):
         # Capture the trusted checksums before regenerating any manifest.
         bag.validate()
         expected = self._payload_checksums(bag)
@@ -762,17 +761,25 @@ class BaseCodebaseReleaseFsApi(ABC):
             if expected.get(key) != checksums:
                 changes.append(path)
                 expected[key] = checksums
+        if remove_generated_cff:
+            expected.pop(f"data/{self.CFF_NAME}", None)
 
         with TemporaryDirectory(dir=self.rootdir) as staging:
             staging = Path(staging)
             snapshot = Path(bag.path)
-            if changes or snapshot != self.aip_dir:
+            if changes or remove_generated_cff or snapshot != self.aip_dir:
                 snapshot = staging / "aip"
                 shutil.copytree(bag.path, snapshot)
                 for path in changes:
                     shutil.copy2(path, snapshot / "data" / path.name)
+                if remove_generated_cff:
+                    (snapshot / "data" / self.CFF_NAME).unlink(missing_ok=True)
                 candidate = bagit.Bag(str(snapshot))
-                if changes:
+                if remove_generated_cff:
+                    candidate.info.pop(self.GENERATED_CFF_TAG, None)
+                elif any(path.name == self.CFF_NAME for path in changes):
+                    candidate.info[self.GENERATED_CFF_TAG] = "true"
+                if changes or remove_generated_cff:
                     candidate.save(manifests=True)
                 if self._payload_checksums(candidate) != expected:
                     raise bagit.BagValidationError("Candidate manifest differs from the expected release payload")
@@ -793,23 +800,20 @@ class BaseCodebaseReleaseFsApi(ABC):
         written = []
         if self.create_or_update_codemeta(force=force):
             written.append(self.codemeta_path)
-        if self.create_or_update_citation_cff(force=force):
-            written.append(self.cff_path)
-        elif force and self.release.is_published and (self.aip_contents_dir / self.cff_path.name).exists():
-            raise ValueError("Cannot refresh the published archive with a stale CITATION.cff")
         if self.create_or_update_license(force=force):
             written.append(self.license_path)
         return written
 
     def rebuild_metadata(self):
+        """Refresh package metadata and report whether CFF needs a retry."""
         written = self.create_or_update_metadata_files(force=True)
         if not self.release.live:
-            return
+            return False
         if not self.aip_dir.exists():
             if self.archivepath.exists():
                 raise FileNotFoundError(self.aip_dir)
-            return
-        self._publish_verified_archive(bagit.Bag(str(self.aip_dir)), written)
+            return False
+        return self._publish_archive_with_citation(bagit.Bag(str(self.aip_dir)), written)
 
 
 class CodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
@@ -1101,13 +1105,6 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
         created = super().create_or_update_codemeta(force=force)
         if created:
             name = str(self.codemeta_path.relative_to(self.sip_contents_dir))
-            self.manifest.add_file(name, FileCategories.metadata)
-        return created
-
-    def create_or_update_citation_cff(self, force=False):
-        created = super().create_or_update_citation_cff(force)
-        if created:
-            name = str(self.cff_path.relative_to(self.sip_contents_dir))
             self.manifest.add_file(name, FileCategories.metadata)
         return created
 

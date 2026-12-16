@@ -153,7 +153,7 @@ Consumers MUST use the `name` discriminator rather than array position to identi
 
 ## External representation profiles
 
-CodeMeta is the canonical external interchange representation generated from the authoritative models. Published package metadata includes CodeMeta and CFF. DOI registration metadata uses DataCite. Converters MUST avoid lossy transforms when the destination schema can represent the source value.
+CodeMeta is the canonical external interchange representation generated from the authoritative models. Publication requires valid, version-specific CodeMeta in the published package. DOI registration metadata uses DataCite. Converters MUST avoid lossy transforms when the destination schema can represent the source value.
 
 ```{table} Key CodeMeta crosswalk
 
@@ -175,9 +175,13 @@ CodeMeta is the canonical external interchange representation generated from the
 | publication timestamps          | `datePublished`, `copyrightYear` | Derive from the release publication event.                                                                                  |
 ```
 
-Unpublished releases currently expose only minimal generated CodeMeta (`SoftwareSourceCode` type and name). Full public metadata MUST be generated synchronously during publication after the release status and publication timestamps have been set.
+Unpublished releases currently expose only minimal generated CodeMeta (`SoftwareSourceCode` type and name). Full public CodeMeta MUST be generated synchronously during publication after the release status and publication timestamps have been set.
 
-CFF is derived through the CodeMeta-to-CFF conversion. DataCite metadata MUST include the CoMSES publisher identity, software resource type, creators, title, version, publication year, license, and version relationships. Release relationships use `IsVersionOf`, `IsNewVersionOf`, and `IsPreviousVersionOf` as applicable; concept records use `HasVersion`.
+`CITATION.cff` is optional. CoMSES derives its generated CFF from CodeMeta and records its provenance in the archival package. A submitted CFF stays at its original path with its original bytes. A root-level CFF without recorded generated provenance is preserved, including in legacy packages. If CFF generation fails, CoMSES logs the release ID, publishes or refreshes the package with its required CodeMeta, and retries the generated export in the background. The archive omits any stale CoMSES-generated CFF until a retry succeeds.
+
+Operators can enqueue `library.tasks.update_fs_release_metadata` with the release ID after automatic retries are exhausted.
+
+DataCite metadata MUST include the CoMSES publisher identity, software resource type, creators, title, version, publication year, license, and version relationships. Release relationships use `IsVersionOf`, `IsNewVersionOf`, and `IsPreviousVersionOf` as applicable; concept records use `HasVersion`.
 
 ## Snapshots, packages, and synchronization
 

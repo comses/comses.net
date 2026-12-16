@@ -2362,7 +2362,10 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             # Save both snapshots before installing the archive for this publication.
             self.save(rebuild_fs=False)
             codebase.save(rebuild_metadata=True, rebuild_release_metadata=False)
-            self.get_fs_api().build_archive_from_submission()
+            if self.get_fs_api().build_archive_from_submission():
+                from .tasks import update_fs_release_metadata
+
+                transaction.on_commit(lambda release_id=self.id: update_fs_release_metadata(release_id), robust=True)
 
     @transaction.atomic
     def unpublish(self):
