@@ -51,6 +51,7 @@ COMPOSE_SOURCE_FILES := $(shell bash "$(DEPLOY_SCRIPTS_DIR)/storage-layout.sh" -
 ifneq ($(.SHELLSTATUS),0)
 $(error cannot resolve Compose overlays from storage-layout.sh)
 endif
+COMPOSE_ASSET_PROFILE := $(if $(filter staging prod,$(DEPLOY_ENVIRONMENT)),--profile assets)
 ifeq ($(origin COMSES_APP_ROOT),undefined)
 COMSES_APP_ROOT := $(shell bash "$(DEPLOY_SCRIPTS_DIR)/storage-layout.sh" --get APP_ROOT "$(DEPLOY_ENVIRONMENT)" "")
 ifneq ($(.SHELLSTATUS),0)
@@ -106,7 +107,7 @@ unexport RELEASE_VERSION
 
 .PHONY: build
 build: docker-compose.yml secrets $(COMPOSE_STORAGE_PREREQUISITES)
-	@$(COMPOSE) build --pull --parallel $(DOCKER_BUILD_FLAGS)
+	@$(COMPOSE) $(COMPOSE_ASSET_PROFILE) build --pull --parallel $(DOCKER_BUILD_FLAGS)
 
 $(BORG_REPO_PATH):
 	@mkdir -p $(@D)
@@ -188,7 +189,7 @@ docker-compose.yml: base.yml dev.yml staging.yml test.yml prod.yml config.mk \
 	@case "$(DEPLOY_ENVIRONMENT)" in dev|staging|test|prod) ;; *) echo "invalid deployment environment" >&2; exit 1;; esac
 	@set -eu; umask 077; tmp=$$(mktemp ./docker-compose.yml.XXXXXX); \
 	trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
-	$(COMPOSE_BASE) $(addprefix -f ,$(COMPOSE_SOURCE_FILES)) config > "$$tmp"; \
+	$(COMPOSE_BASE) $(addprefix -f ,$(COMPOSE_SOURCE_FILES)) $(COMPOSE_ASSET_PROFILE) config > "$$tmp"; \
 	mv -f "$$tmp" docker-compose.yml
 
 .PHONY: set-db-password
@@ -205,12 +206,16 @@ secrets: $(SECRETS_DIR) $(GENERATED_SECRETS)
 .PHONY: deploy
 deploy:
 	@"$(DEPLOY_SCRIPTS_DIR)/deploy-preflight"
-	+@$(MAKE) build
+	+@$(MAKE) docker-compose.yml secrets
+	@$(COMPOSE) $(COMPOSE_ASSET_PROFILE) build --parallel $(DOCKER_BUILD_FLAGS)
 	$(COMPOSE) pull -q db redis elasticsearch
 ifneq ($(DEPLOY_ENVIRONMENT),dev)
 	$(COMPOSE) pull -q nginx
 endif
 	@"$(DEPLOY_SCRIPTS_DIR)/deploy-preflight" --rendered docker-compose.yml
+ifneq ($(filter staging prod,$(DEPLOY_ENVIRONMENT)),)
+	$(COMPOSE) run --rm --no-deps --interactive=false --no-tty vite
+endif
 	$(COMPOSE) up -d --quiet-pull
 	$(SLEEP) 42
 	$(COMPOSE) exec server inv prepare
