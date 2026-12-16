@@ -1,4 +1,6 @@
+from contextlib import ExitStack, contextmanager
 from abc import ABC, abstractmethod
+import hashlib
 import json
 import requests
 import yaml
@@ -357,6 +359,9 @@ class BaseCodebaseReleaseFsApi(ABC):
     Base interface to maintain files associated with a codebase release
     """
 
+    CFF_NAME = "CITATION.cff"
+    GENERATED_CFF_TAG = "CoMSES-Generated-CFF"
+
     def __init__(
         self,
         codebase_release,
@@ -417,10 +422,6 @@ class BaseCodebaseReleaseFsApi(ABC):
     @property
     def cff_contents(self) -> str:
         return self.release.cff_yaml_str
-
-    @property
-    def cff_path(self):
-        return self.sip_contents_dir.joinpath("CITATION.cff")
 
     @property
     def license_path(self):
@@ -496,16 +497,6 @@ class BaseCodebaseReleaseFsApi(ABC):
     def _create_msg_group(self):
         return MessageGroup()
 
-    def validate_bagit(self, sip_bag=None):
-        bag = sip_bag or self.get_or_create_sip_bag()
-        try:
-            bag.validate()
-        except bagit.BagValidationError as e:
-            logger.exception(e)
-
-        for path, fixity in bag.entries.items():
-            logger.info("path %s with md5 %s", path, fixity)
-
     @classmethod
     def initialize(
         cls,
@@ -539,25 +530,6 @@ class BaseCodebaseReleaseFsApi(ABC):
             return True
         return False
 
-    def create_or_update_citation_cff(self, force=False):
-        """
-        Returns True if a CITATION.cff file was created, False otherwise.
-        Unpublished releases have minimal CodeMeta without the authors required by CFF.
-        """
-        if not self.release.live:
-            return False
-        path = self.cff_path
-        if path.exists() and not force:
-            return False
-        try:
-            cff_contents = self.cff_contents
-        except Exception as e:
-            logger.exception(f"error generating CITATION.cff for release {self.release}: {e}")
-            return False
-        with path.open(mode="w", encoding="utf-8") as cff_out:
-            cff_out.write(cff_contents)
-        return True
-
     def create_or_update_license(self, force=False):
         """
         Returns True if a LICENSE file was created, False otherwise
@@ -570,16 +542,25 @@ class BaseCodebaseReleaseFsApi(ABC):
         return False
 
     def build_published_archive(self, force=False):
-        self.create_or_update_codemeta(force=force)
-        self.create_or_update_citation_cff(force=force)
-        self.create_or_update_license(force=force)
-        bag = self.get_or_create_sip_bag(self.bagit_info)
-        self.validate_bagit(bag)
-        self.build_archive(force=force)
+        if not self.aip_dir.exists():
+            raise FileNotFoundError(self.aip_dir)
+        if force:
+            self.rebuild_metadata()
+        elif not self.archivepath.exists():
+            self._publish_verified_archive(bagit.Bag(str(self.aip_dir)))
+
+    def build_archive_from_submission(self):
+        """Freeze the current submission and report whether CFF needs a retry."""
+        # A failed transaction can leave these paths behind. Freeze the current SIP
+        # on every transition to published, including after an operator withdrawal.
+        self.create_or_update_metadata_files(force=True)
+        # The draft already has a BagIt declaration. Do not re-bag a malformed submission.
+        bag = bagit.Bag(str(self.sip_dir))
+        bag.save(manifests=True)
+        return self._publish_archive_with_citation(bag)
 
     def build_review_archive(self):
         self.create_or_update_codemeta(force=True)
-        self.create_or_update_citation_cff(force=True)
         self.create_or_update_license(force=True)
         shutil.make_archive(
             str(self.review_archivepath.with_suffix("")),
@@ -632,45 +613,207 @@ class BaseCodebaseReleaseFsApi(ABC):
         bag.save(manifests=True)
         return bag
 
-    def build_aip(self, sip_dir: Optional[str] = None):
-        logger.info("building aip")
-        if sip_dir is None:
-            sip_dir = str(self.sip_dir)
-        shutil.rmtree(str(self.aip_dir), ignore_errors=True)
-        shutil.copytree(sip_dir, str(self.aip_dir))
-
-    def build_archive_at_dest(self, dest):
+    def build_archive_at_dest(self, dest, contents_dir=None):
         logger.info("building archive")
-        self.build_aip()
-        if self.aip_contents_dir.exists():
+        contents_dir = self.aip_contents_dir if contents_dir is None else contents_dir
+        if contents_dir.is_dir():
             with zipfile.ZipFile(dest, "w") as archive:
-                for root_path, dirs, file_paths in os.walk(str(self.aip_contents_dir)):
+                for root_path, dirs, file_paths in os.walk(contents_dir):
                     for file_path in file_paths:
                         path = Path(root_path, file_path)
-                        archive.write(
-                            str(path),
-                            arcname=str(path.relative_to(self.aip_contents_dir)),
-                        )
+                        archive.write(path, arcname=path.relative_to(contents_dir))
             logger.info("building archive succeeded")
             return True
         else:
             logger.error("building archive failed - no aip directory")
             return False
 
-    def build_archive(self, force=False):
-        if not self.archivepath.exists() or force:
-            self.build_archive_at_dest(dest=str(self.archivepath))
+    @staticmethod
+    def _payload_checksums(bag):
+        return {
+            path: {algorithm: digest.lower() for algorithm, digest in hashes.items()}
+            for path, hashes in bag.payload_entries().items()
+        }
+
+    @staticmethod
+    def _checksums(stream, algorithms):
+        hashes = {algorithm: hashlib.new(algorithm) for algorithm in algorithms}
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            for digest in hashes.values():
+                digest.update(chunk)
+        return {algorithm: digest.hexdigest() for algorithm, digest in hashes.items()}
+
+    @classmethod
+    def _verify_zip(cls, archive_path, expected):
+        remaining = expected.copy()
+        with zipfile.ZipFile(archive_path) as archive:
+            for entry in archive.infolist():
+                checksums = remaining.pop("data/" + entry.filename, None)
+                if checksums is None:
+                    raise bagit.BagValidationError(f"Unexpected or duplicate ZIP member: {entry.filename}")
+                with archive.open(entry) as stream:
+                    if cls._checksums(stream, checksums) != checksums:
+                        raise bagit.BagValidationError(f"ZIP checksum mismatch: {entry.filename}")
+        if remaining:
+            raise bagit.BagValidationError(f"Missing ZIP member: {next(iter(remaining))}")
+
+    def _install_aip(self, snapshot, rollback):
+        if self.aip_dir.exists():
+            previous = self.aip_dir.rename(snapshot.parent / "previous-aip")
+            rollback.callback(previous.rename, self.aip_dir)
+        snapshot.rename(self.aip_dir)
+        rollback.callback(self.aip_dir.rename, snapshot)
+
+    def _inspect_legacy_aip(self, path):
+        if path.is_symlink() or any(entry.is_symlink() for entry in path.rglob("*")):
+            raise bagit.BagValidationError("AIP contains a symbolic link")
+        bag = bagit.Bag(str(path))
+        try:
+            bag.validate()
+            return bag, []
+        except bagit.BagValidationError as original_error:
+            generated_files = {
+                "data/codemeta.json": lambda: self.codemeta_contents,
+                f"data/{self.CFF_NAME}": lambda: self.cff_contents,
+                "data/LICENSE": lambda: self.release.license_text,
+            }
+            saved = self._payload_checksums(bag)
+            if not saved.keys() - generated_files.keys():
+                raise bagit.BagValidationError("AIP has no saved submitted-file checksums") from original_error
+
+            changes = []
+            for name, render in generated_files.items():
+                file = path / name
+                if not file.is_file():
+                    continue
+                with file.open("rb") as stream:
+                    checksums = self._checksums(stream, bag.algorithms)
+                if saved.get(name) == checksums:
+                    continue
+                try:
+                    generated = render().encode("utf-8")
+                except Exception as exc:
+                    raise bagit.BagValidationError(f"Could not verify generated metadata: {name}") from exc
+                if generated and checksums == {
+                    algorithm: hashlib.new(algorithm, generated).hexdigest() for algorithm in bag.algorithms
+                }:
+                    bag.entries[name] = checksums
+                    changes.append(name)
+
+            # Legacy metadata writes also left the payload size summary stale.
+            # Ignore it in memory while checking inventory, saved hashes and tags.
+            bag.info.pop("Payload-Oxum", None)
+            bag.validate()
+            if not changes:
+                raise original_error
+            return bag, changes
+
+    def reconcile_aip_manifests(self, *, apply=False):
+        """Audit legacy metadata entries and optionally repair the verified AIP."""
+        _, changes = self._inspect_legacy_aip(self.aip_dir)
+        if not apply or not changes:
+            return changes
+
+        with TemporaryDirectory(dir=self.rootdir) as staging:
+            snapshot = Path(staging) / "aip"
+            shutil.copytree(self.aip_dir, snapshot, symlinks=True)
+            bag, changes = self._inspect_legacy_aip(snapshot)
+            if not changes:
+                return changes
+            expected = self._payload_checksums(bag)
+            bag.save(manifests=True)
+            if self._payload_checksums(bag) != expected:
+                raise bagit.BagValidationError("Repaired manifest differs from the verified payload")
+            bag.validate()
+            with ExitStack() as rollback:
+                self._install_aip(snapshot, rollback)
+                rollback.pop_all()
+        return changes
+
+    def _publish_archive_with_citation(self, bag, generated=()):
+        """Publish required metadata and report whether optional CFF generation failed."""
+        cff_entry = f"data/{self.CFF_NAME}"
+        has_generated_cff = bag.info.get(self.GENERATED_CFF_TAG) == "true"
+        if not has_generated_cff and any(path.casefold() == cff_entry.casefold() for path in bag.payload_entries()):
+            self._publish_verified_archive(bag, generated)
+            return False
+
+        with TemporaryDirectory(dir=self.rootdir) as staging:
+            cff = Path(staging) / self.CFF_NAME
+            try:
+                cff.write_text(self.cff_contents, encoding="utf-8")
+            except Exception:
+                logger.exception("Could not generate CITATION.cff for release %s", self.release_id)
+                self._publish_verified_archive(bag, generated, remove_generated_cff=has_generated_cff)
+                return True
+            self._publish_verified_archive(bag, (*generated, cff))
+        return False
+
+    def _publish_verified_archive(self, bag, generated=(), *, remove_generated_cff=False):
+        # Capture the trusted checksums before regenerating any manifest.
+        bag.validate()
+        expected = self._payload_checksums(bag)
+        changes = []
+        for path in generated:
+            key = "data/" + path.name
+            with path.open("rb") as stream:
+                checksums = self._checksums(stream, bag.algorithms)
+            if expected.get(key) != checksums:
+                changes.append(path)
+                expected[key] = checksums
+        if remove_generated_cff:
+            expected.pop(f"data/{self.CFF_NAME}", None)
+
+        with TemporaryDirectory(dir=self.rootdir) as staging:
+            staging = Path(staging)
+            snapshot = Path(bag.path)
+            if changes or remove_generated_cff or snapshot != self.aip_dir:
+                snapshot = staging / "aip"
+                shutil.copytree(bag.path, snapshot)
+                for path in changes:
+                    shutil.copy2(path, snapshot / "data" / path.name)
+                if remove_generated_cff:
+                    (snapshot / "data" / self.CFF_NAME).unlink(missing_ok=True)
+                candidate = bagit.Bag(str(snapshot))
+                if remove_generated_cff:
+                    candidate.info.pop(self.GENERATED_CFF_TAG, None)
+                elif any(path.name == self.CFF_NAME for path in changes):
+                    candidate.info[self.GENERATED_CFF_TAG] = "true"
+                if changes or remove_generated_cff:
+                    candidate.save(manifests=True)
+                if self._payload_checksums(candidate) != expected:
+                    raise bagit.BagValidationError("Candidate manifest differs from the expected release payload")
+                candidate.validate()
+
+            archive = staging / "archive.zip"
+            if not self.build_archive_at_dest(archive, snapshot / "data"):
+                raise FileNotFoundError(snapshot / "data")
+            self._verify_zip(archive, expected)
+
+            with ExitStack() as rollback:
+                if snapshot != self.aip_dir:
+                    self._install_aip(snapshot, rollback)
+                archive.replace(self.archivepath)
+                rollback.pop_all()
 
     def create_or_update_metadata_files(self, force=False):
-        self.create_or_update_codemeta(force=force)
-        self.create_or_update_citation_cff(force=force)
-        self.create_or_update_license(force=force)
+        written = []
+        if self.create_or_update_codemeta(force=force):
+            written.append(self.codemeta_path)
+        if self.create_or_update_license(force=force):
+            written.append(self.license_path)
+        return written
 
     def rebuild_metadata(self):
-        self.create_or_update_metadata_files(force=True)
-        # only rebuild the archive package if it already exists
-        if self.aip_dir.exists():
-            self.build_archive(force=True)
+        """Refresh package metadata and report whether CFF needs a retry."""
+        written = self.create_or_update_metadata_files(force=True)
+        if not self.release.live:
+            return False
+        if not self.aip_dir.exists():
+            if self.archivepath.exists():
+                raise FileNotFoundError(self.aip_dir)
+            return False
+        return self._publish_archive_with_citation(bagit.Bag(str(self.aip_dir)), written)
 
 
 class CodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
@@ -773,10 +916,7 @@ class CodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
     def rebuild(self) -> MessageGroup:
         """rebuild the submission package and archive if it already exists"""
         msgs = self.build_sip()
-        self.create_or_update_metadata_files(force=True)
-        # only rebuild the archive package if it already exists
-        if self.aip_dir.exists():
-            self.build_archive(force=True)
+        self.rebuild_metadata()
         return msgs
 
     def clear_category(self, category: FileCategories):
@@ -907,9 +1047,7 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
     """
     File system API for managing an imported (i.e. from a GitHub release) codebase release.
 
-    NOTE: This is not currently protected against concurrent file access but only the submitter can edit files
-    associated with a codebase release at the moment. Will need to implement file locks if/when this assumption fails to
-    hold
+    The importer stages downloads privately and installs them under the publication locks.
     """
 
     def __init__(
@@ -970,13 +1108,6 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
             self.manifest.add_file(name, FileCategories.metadata)
         return created
 
-    def create_or_update_citation_cff(self, force=False):
-        created = super().create_or_update_citation_cff(force)
-        if created:
-            name = str(self.cff_path.relative_to(self.sip_contents_dir))
-            self.manifest.add_file(name, FileCategories.metadata)
-        return created
-
     def create_or_update_license(self, force=False):
         created = super().create_or_update_license(force)
         if created:
@@ -984,18 +1115,16 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
             self.manifest.add_file(name, FileCategories.metadata)
         return created
 
-    def download_archive(self, download_url: str, installation_token: str) -> Path:
+    @staticmethod
+    def download_archive(download_url: str, installation_token: str, destination: Path) -> Path:
         """Stage a bounded ZIP download, then atomically replace the local archive."""
-        originals_storage = self.get_originals_storage()
-        originals_dir = Path(originals_storage.location)
-        originals_dir.mkdir(parents=True, exist_ok=True)
         # Remote headers and Git tags are metadata, never local filesystem paths.
-        file_path = originals_dir / "release.zip"
+        file_path = destination / "release.zip"
         budget = fs.ArchiveBudget()
         headers = {
             "Authorization": f"Bearer {installation_token}",
         }
-        with TemporaryDirectory(dir=originals_dir) as staging:
+        with TemporaryDirectory(dir=destination) as staging:
             staged_path = Path(staging) / "release.zip"
             with requests.get(download_url, headers=headers, stream=True, timeout=(10, 15)) as response:
                 response.raise_for_status()
@@ -1003,13 +1132,13 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
                 if content_length is not None and int(content_length) > budget.input_limit:
                     raise fs.ArchiveLimitError(f"Archive download exceeds {budget.input_limit} bytes")
                 downloaded = 0
-                with staged_path.open("wb") as destination:
+                with staged_path.open("wb") as output:
                     for chunk in response.iter_content(chunk_size=64 * 1024):
                         budget.check_time()
                         downloaded += len(chunk)
                         if downloaded > budget.input_limit:
                             raise fs.ArchiveLimitError(f"Archive download exceeds {budget.input_limit} bytes")
-                        destination.write(chunk)
+                        output.write(chunk)
                 budget.check_time()
             if not zipfile.is_zipfile(staged_path):
                 raise ValueError("Downloaded archive must be a ZIP file")
@@ -1018,36 +1147,35 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
         logger.info(f"downloaded imported release archive to {file_path}")
         return file_path
 
-    def extract_to_sip(self, archive_path: Path):
-        """Extract the downloaded release package archive into the SIP storage"""
-        sip_storage = self.get_sip_storage()
-        if not zipfile.is_zipfile(str(archive_path)):
-            raise ValueError("Archive file must be a zip archive")
-        # Keep the existing SIP intact if validation, decompression or CRC checks fail.
-        with TemporaryDirectory() as staging:
-            extract_zip_without_top_dir(archive_path, Path(staging))
-            sip_storage.clear()
-            shutil.copytree(staging, sip_storage.location, dirs_exist_ok=True)
-        logger.info(f"extracted imported release archive to {sip_storage.location}")
+    @contextmanager
+    def stage_release_package(self, download_url, installation_token):
+        """Download, validate and read metadata without touching the active submission."""
+        self.rootdir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=self.rootdir) as tmp:
+            staging = Path(tmp)
+            archive = self.download_archive(download_url, installation_token, destination=staging)
+            contents = staging / "data"
+            contents.mkdir()
+            extract_zip_without_top_dir(archive, contents)
+            paths = [path.relative_to(contents) for path in contents.rglob("*") if path.is_file()]
+            yield staging, paths, self._extract_metadata_files(contents, paths)
 
-    def import_release_package(self, installation_token: str, download_url: str | None = None) -> tuple[dict, dict]:
-        """import a release archive from a remote URL (imported_release_sync_state.download_url by default)
-        by downloading into the originals storage and extracting into the SIP storage.
+    def install_staged_package(self, staging, rollback):
+        """Swap paths on the release filesystem while the caller holds the release lock."""
+        self.originals_dir.mkdir(parents=True, exist_ok=True)
+        for incoming, dest in (
+            (staging / "release.zip", self.originals_dir / "release.zip"),
+            (staging / "data", self.sip_contents_dir),
+        ):
+            if dest.exists():
+                backup = staging / ("previous-" + dest.name)
+                dest.rename(backup)
+                rollback.callback(backup.rename, dest)
+            incoming.rename(dest)
+            rollback.callback(dest.rename, incoming)
 
-        returns a tuple of dicts representing extracted metadata from known metadata files found in the archive,
-        currently: (codemeta.json, CITATION.cff)
-
-        NOTE: currently only supports zip archives
-        """
-        if download_url is None:
-            download_url = self.imported_release_sync_state.download_url
-        archive_path = self.download_archive(download_url, installation_token)
-        self.extract_to_sip(archive_path)
-        sip_contents = list(self.get_sip_storage().list())
-        self.manifest.build(sip_contents)
-        return self._extract_metadata_files(sip_contents)
-
-    def _extract_metadata_files(self, sip_contents) -> tuple[dict, dict]:
+    @staticmethod
+    def _extract_metadata_files(contents, sip_contents) -> tuple[dict, dict]:
         """searches the extracted archive for known metadata files and returns their contents
 
         returns a tuple of dicts, currently: (codemeta.json, CITATION.cff)
@@ -1074,7 +1202,7 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
 
         if codemeta_path:
             try:
-                with self.get_sip_storage().open(str(codemeta_path), mode="r") as f:
+                with (contents / codemeta_path).open() as f:
                     file_content = f.read()
                 parsed = json.loads(file_content)
                 codemeta = parsed if isinstance(parsed, dict) else None
@@ -1083,7 +1211,7 @@ class ImportedCodebaseReleaseFsApi(BaseCodebaseReleaseFsApi):
 
         if cff_path:
             try:
-                with self.get_sip_storage().open(str(cff_path), mode="r") as f:
+                with (contents / cff_path).open() as f:
                     file_content = f.read()
                 parsed = yaml.safe_load(file_content)
                 cff = parsed if isinstance(parsed, dict) else None
@@ -1128,8 +1256,8 @@ class CodebaseGitRepositoryApi:
         releases = codebase.mirrorable_releases()
         for release in releases:
             release_fs_api = release.get_fs_api()
-            sip_storage = release_fs_api.get_sip_storage()
-            for file in sip_storage.list(absolute=True):
+            aip_storage = release_fs_api.get_aip_storage()
+            for file in aip_storage.list(absolute=True):
                 if file.stat().st_size > cls.FILE_SIZE_LIMIT:
                     file_size_mb = file.stat().st_size / cls.MEGABYTE
                     raise ValidationError(
@@ -1179,37 +1307,47 @@ class CodebaseGitRepositoryApi:
                     r=True,
                 )
 
-    def add_release_files(self, release):
-        """
-        copy over submission package files for a release to the working tree of the git repo
-        starting from a clean directory by removing all files except .git/
-        """
-        release_fs_api: CodebaseReleaseFsApi = release.get_fs_api()
-        sip_storage = release_fs_api.get_sip_storage()
-        self.clear_existing_files()
-        # copy over files from the sip storage and add to the index
-        # FIXME: consider moving this copy all operation to the CodebaseReleaseStorage class
-        for file in sip_storage.list(absolute=True):
-            rel_path = file.relative_to(sip_storage.location)
-            dest_path = self.repo_dir / rel_path
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(file, dest_path)
-            self.repo.index.add([str(rel_path)])
+    @staticmethod
+    @contextmanager
+    def _verified_release_payloads(releases):
+        """Stage and verify the whole batch before any mirror changes."""
+        with ExitStack() as staging:
+            payloads = {}
+            for release in releases:
+                api = release.get_fs_api()
+                if not api.aip_contents_dir.is_dir():
+                    raise FileNotFoundError(api.aip_contents_dir)
+                snapshot = Path(staging.enter_context(TemporaryDirectory(dir=api.rootdir))) / "aip"
+                # Validate the private copy so an AIP replacement cannot change the
+                # bytes read by Git after verification.
+                shutil.copytree(api.aip_dir, snapshot)
+                bagit.Bag(str(snapshot)).validate()
+                payloads[release.pk] = snapshot / "data"
+            yield payloads
 
-    def add_readme(self, release):
+    def add_release_files(self, contents_dir: Path):
+        """Replace the working tree with verified release files and stage them in Git."""
+        self.clear_existing_files()
+        for file in contents_dir.rglob("*"):
+            if file.is_file():
+                rel_path = file.relative_to(contents_dir)
+                dest_path = self.repo_dir / rel_path
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(file, dest_path)
+                self.repo.index.add([str(rel_path)])
+
+    def add_readme(self, contents_dir: Path):
         """
         add a readme file to the repository root. If one already exists somewhere, move it.
         Otherwise, generate one from a template
         """
-        release_fs_api: CodebaseReleaseFsApi = release.get_fs_api()
-        sip_storage = release_fs_api.get_sip_storage()
         readme_pattern = re.compile(
             r"(?i)^readme(?:\.(?:markdown|mdown|mkdn|md|textile|rdoc|org|creole|mediawiki|wiki|rst|asciidoc|adoc|asc|pod|txt))?$"
         )
-        for file in sip_storage.list(absolute=True):
+        for file in contents_dir.rglob("*"):
             # check for an existing readme and duplicate it to the repo root
             # for github to recognize. Otherwise, we'll generate one later
-            if readme_pattern.match(file.name):
+            if file.is_file() and readme_pattern.match(file.name):
                 shutil.copy(file, self.repo_dir / file.name)
                 self.repo.index.add([file.name])
                 return
@@ -1257,12 +1395,12 @@ class CodebaseGitRepositoryApi:
         self.repo.create_head(release_branch_name, commit)
         return release_branch_name
 
-    def build_release_refs(self, release):
+    def build_release_refs(self, release, contents_dir: Path):
         """
         commit the release, create a branch/tag, and create the git ref sync state
         """
-        self.add_release_files(release)
-        self.add_readme(release)
+        self.add_release_files(contents_dir)
+        self.add_readme(contents_dir)
         commit, tag_name = self.commit_release(release)
         branch_name = self.create_release_branch(release, commit)
         # create git ref sync state for the release
@@ -1283,19 +1421,21 @@ class CodebaseGitRepositoryApi:
 
         returns None if no changes were made, otherwise returns the updated repo
         """
-        self.initialize(should_exist=True)
-        release_branch_name = self.get_release_branch_name(release)
-        # determine whether this is the latest release (i.e. points to the
-        # same thing as main) and should merge back into main
-        release_branch = self.repo.heads[release_branch_name]
-        main_branch = self.repo.heads[self.DEFAULT_BRANCH_NAME]
-        merge_into_main = (main_branch.commit == release_branch.commit) and (
-            main_branch.commit == self.repo.head.commit
-        )
+        with self._verified_release_payloads([release]) as payloads:
+            self.initialize(should_exist=True)
+            release_branch_name = self.get_release_branch_name(release)
+            # determine whether this is the latest release (i.e. points to the
+            # same thing as main) and should merge back into main
+            release_branch = self.repo.heads[release_branch_name]
+            main_branch = self.repo.heads[self.DEFAULT_BRANCH_NAME]
+            merge_into_main = (main_branch.commit == release_branch.commit) and (
+                main_branch.commit == self.repo.head.commit
+            )
 
-        self.repo.git.checkout(release_branch_name)
-        self.add_release_files(release)
-        self.add_readme(release)
+            self.repo.git.checkout(release_branch_name)
+            contents_dir = payloads[release.pk]
+            self.add_release_files(contents_dir)
+            self.add_readme(contents_dir)
 
         # check for changes before committing
         if not self.repo.is_dirty():
@@ -1341,7 +1481,6 @@ class CodebaseGitRepositoryApi:
         if not releases:
             # nothing to do, return the existing repo
             return Repo(self.repo_dir)
-        self.initialize(should_exist=True)
         # make sure the releases are higher than the latest mirrored release
         latest_built_state = self.codebase.latest_release_git_ref_sync_state()
         if latest_built_state is not None:
@@ -1353,8 +1492,10 @@ class CodebaseGitRepositoryApi:
         # make sure the releases are ordered by version number
         releases = sorted(releases, key=lambda r: Version(r.version_number))
         # append releases to the git repo by adding files, committing, and creating a branch
-        for release in releases:
-            self.build_release_refs(release)
+        with self._verified_release_payloads(releases) as payloads:
+            self.initialize(should_exist=True)
+            for release in releases:
+                self.build_release_refs(release, payloads[release.pk])
         self.checkout_main(update_main_git_ref_sync_state=True)
         return Repo(self.repo_dir)
 
@@ -1369,11 +1510,12 @@ class CodebaseGitRepositoryApi:
         releases = self.codebase.mirrorable_releases()
         if not releases:
             raise ValidationError("Must have at least one public release to build from")
-        if self.repo_dir.exists():
-            shutil.rmtree(self.repo_dir)
-        self.initialize()
-        for release in releases:
-            self.build_release_refs(release)
+        with self._verified_release_payloads(releases) as payloads:
+            if self.repo_dir.exists():
+                shutil.rmtree(self.repo_dir)
+            self.initialize()
+            for release in releases:
+                self.build_release_refs(release, payloads[release.pk])
         self.checkout_main(update_main_git_ref_sync_state=True)
         return Repo(self.repo_dir)
 
