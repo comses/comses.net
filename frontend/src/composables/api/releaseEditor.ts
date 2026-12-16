@@ -4,6 +4,20 @@ import { parseDates } from "@/util";
 import type { CodebaseRelease } from "@/types";
 import type { AxiosProgressEvent, AxiosError } from "axios";
 
+function versionUrlSegment(label: string) {
+  if (/^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(label) && label !== "add" && label !== "draft") {
+    return label;
+  }
+  const bytes = new TextEncoder().encode(label);
+  return (
+    "~" +
+    btoa(String.fromCharCode(...bytes))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "")
+  );
+}
+
 export function useReleaseEditorAPI() {
   /**
    * Composable function for making requests to the codebase release API
@@ -15,7 +29,7 @@ export function useReleaseEditorAPI() {
   const { state, get, post, postForm, put, del, detailUrl } = useAxios(baseUrl);
 
   function releaseDetailUrl(identifier: string, versionNumber: string, paths: string[] = []) {
-    return detailUrl(identifier, ["releases", versionNumber, ...paths]);
+    return detailUrl(identifier, ["releases", versionUrlSegment(versionNumber), ...paths]);
   }
 
   // urls

@@ -175,6 +175,10 @@ export function parseNonValidationError(errorResponse: AxiosResponse): string[] 
       return [
         "Server Resource Not Found Error (tried to read, create or modify something that does not exist)",
       ];
+    case 409:
+      return [
+        typeof errorResponse.data?.detail === "string" ? errorResponse.data.detail : "Request conflict.",
+      ];
     case 500:
       return ["Internal Server Error (server has a bug)"];
     default:

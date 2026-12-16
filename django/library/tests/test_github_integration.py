@@ -163,14 +163,16 @@ class GitHubReleaseImporterTests(TransactionTestCase):
         )
         self.mock_archive(mock_download, citation=citation)
 
-        # import a new release
+        tag = "models/v1.0.0-rc.1+model"
+        self.sync_state.tag_name = tag
+        self.sync_state.save(update_fields=["tag_name"])
         importer = self.create_importer("12345")
         success = importer.import_new_release()
 
         # check that it was successful and objects were created
         self.assertTrue(success)
-        self.assertTrue(CodebaseRelease.objects.filter(codebase=self.codebase, version_number="1.0.0").exists())
-        release = CodebaseRelease.objects.get(version_number="1.0.0")
+        release = self.codebase.releases.get()
+        self.assertEqual(release.version_number, tag)
         self.assertEqual(release.imported_release_sync_state.github_release_id, "12345")
         self.assertEqual(release.submitter, self.codebase.submitter)
         mock_download.assert_called_once()
@@ -244,7 +246,7 @@ class GitHubReleaseImporterTests(TransactionTestCase):
                 editor.force_authenticate(self.user)
                 response = editor.post(
                     release.get_absolute_url() + "publish/",
-                    {"version_number": "1.0.1"},
+                    {"version_number": release.version_number},
                     format="json",
                     HTTP_ACCEPT="application/json",
                 )
@@ -258,7 +260,7 @@ class GitHubReleaseImporterTests(TransactionTestCase):
 
         release.refresh_from_db()
         self.assertTrue(release.is_published)
-        self.assertEqual(release.version_number, "1.0.1")
+        self.assertEqual(release.version_number, "v1.0.0")
         self.assertEqual(release.doi, f"{settings.DATACITE_PREFIX}/race")
         self.assertEqual((release.first_published_at, release.last_published_on, release.codemeta_snapshot), published)
         self.codebase.refresh_from_db()
@@ -326,7 +328,7 @@ class GitHubReleaseImporterTests(TransactionTestCase):
         with ZipFile(api.originals_dir / "release.zip") as archive:
             self.assertEqual(archive.read("project/model.py"), b"updated")
         # release version number should NOT have changed
-        self.assertEqual(release.version_number, "1.0.0")
+        self.assertEqual(release.version_number, "v1.0.0")
 
     @patch("library.github_integration.GitHubApi.get_user_installation_access_token", return_value="token")
     @patch("library.fs.requests.get")
@@ -411,7 +413,7 @@ class GitHubReleaseImporterTests(TransactionTestCase):
         self.mock_archive(mock_download)
 
         existing_release = self.codebase.create_release()
-        existing_release.version_number = "1.0.0"
+        existing_release.version_number = "v1.0.0"
         existing_release.save()
 
         importer = self.create_importer("12345")
@@ -419,7 +421,7 @@ class GitHubReleaseImporterTests(TransactionTestCase):
 
         self.assertFalse(success)
         self.assertEqual(
-            CodebaseRelease.objects.filter(codebase=self.codebase, version_number="1.0.0").count(),
+            CodebaseRelease.objects.filter(codebase=self.codebase, version_number="v1.0.0").count(),
             1,
         )
         mock_download.assert_not_called()
@@ -473,7 +475,7 @@ class GitHubIntegrationHelpersTests(TestCase):
         self.assertEqual(raw["id"], 12345)
         self.assertEqual(data["id"], "12345")
         self.assertEqual(data["tag_name"], "v1.2.3")
-        self.assertEqual(data["version"], "1.2.3")
+        self.assertEqual(data["version"], "v1.2.3")
         self.assertTrue(data["has_semantic_versioning"])
 
     def test_serialize_github_release_listing_item_falls_back_to_attributes(self):

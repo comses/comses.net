@@ -1,7 +1,10 @@
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
+from threading import Barrier
 from unittest.mock import patch
+from uuid import uuid4
 from zipfile import ZipFile
 
 import bagit
@@ -11,14 +14,14 @@ from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import transaction
-from django.test import TestCase
+from django.db import connections, transaction
+from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from rest_framework.test import APIClient
 
 from library.fs import FileCategories
 from library.metadata import CodeMetaConverter
-from library.models import OS
+from library.models import OS, Codebase
 from library.tasks import update_fs_release_metadata
 from library.tests.base import CodebaseFactory, ReleaseSetup
 
@@ -125,7 +128,7 @@ class PublishedMetadataEditTests(TestCase):
     def test_publication_saves_exactly_the_snapshot_validated_in_preflight(self):
         convert = CodeMetaConverter.convert_release
         snapshots = []
-        version = "1.2.3"
+        version = "models/2026.12-rc.1+build"
 
         def observe_preflight(candidate):
             self.assertTrue(candidate.is_published)
@@ -144,12 +147,18 @@ class PublishedMetadataEditTests(TestCase):
         preflight.assert_called_once()
         self.release.refresh_from_db()
         self.assertEqual(self.release.codemeta_snapshot, snapshots[0])
+        self.assertEqual(self.release.version_number, version)
+        self.assertNotEqual(self.release.get_absolute_url(), self.url)
+        response = self.client.get(self.release.get_absolute_url(), HTTP_ACCEPT="application/ld+json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["version"], version)
         with ZipFile(self.release.get_fs_api().archivepath) as archive:
             self.assertEqual(json.loads(archive.read("codemeta.json")), snapshots[0])
+            self.assertEqual(yaml.safe_load(archive.read("CITATION.cff"))["version"], version)
 
     def test_publication_checks_version_before_conversion(self):
         with patch.object(CodeMetaConverter, "convert_release") as convert:
-            for payload in ({}, {"versionNumber": "1.2.3-rc.1"}):
+            for payload in ({}, {"versionNumber": "v2\n"}, {"versionNumber": "x" * 129}):
                 with self.subTest(payload=payload):
                     response = self.client.post(
                         self.url + "publish/", payload, format="json", HTTP_ACCEPT="application/json"
@@ -565,3 +574,37 @@ class PublishedMetadataEditTests(TestCase):
         self.assertFalse(self.release.documentation)
         self.assertFalse(self.release.submitted_package)
         self.assertEqual(self.release.release_notes.raw, "Corrected description")
+
+
+class CodebaseSubmissionTests(TransactionTestCase):
+    def test_concurrent_submits_and_retries_create_one_entry(self):
+        user = UserFactory().create()
+        payload = {"title": "Shared title", "description": "Model", "tags": [], "submissionId": str(uuid4())}
+        url = reverse("library:codebase-list")
+        start = Barrier(2)
+
+        def submit():
+            try:
+                client = APIClient()
+                client.force_authenticate(user)
+                start.wait(timeout=10)
+                response = client.post(url, payload, format="json", HTTP_ACCEPT="application/json")
+                return response.status_code, response.json()["identifier"]
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = [pool.submit(submit) for _ in range(2)]
+            responses = [first.result(timeout=30), second.result(timeout=30)]
+        self.assertCountEqual([status for status, _ in responses], [200, 201])
+        self.assertEqual(responses[0][1], responses[1][1])
+        codebase = Codebase.objects.get(submitter=user)
+        self.assertEqual(codebase.releases.count(), 1)
+
+        client = APIClient()
+        client.force_authenticate(user)
+        response = client.post(
+            url, {**payload, "submissionId": str(uuid4())}, format="json", HTTP_ACCEPT="application/json"
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertNotEqual(response.json()["identifier"], codebase.identifier)

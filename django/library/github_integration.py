@@ -29,6 +29,8 @@ from .models import (
 )
 from taggit.models import Tag
 from .serializers import ImportedReleaseSyncStateSerializer
+from .versions import validate_version_label
+from rest_framework.exceptions import ValidationError
 from .fs import CodebaseGitRepositoryApi, ImportedCodebaseReleaseFsApi
 
 logger = logging.getLogger(__name__)
@@ -303,8 +305,8 @@ class GitHubApi:
         remote = local_repo.remote(name="origin")
 
         # determine refs to push
-        branch_name = branch_name or (f"{CodebaseGitRepositoryApi.RELEASE_BRANCH_PREFIX}{release.version_number}")
-        tag_name = tag_name or release.version_number
+        branch_name = branch_name or CodebaseGitRepositoryApi.get_release_branch_name(release)
+        tag_name = tag_name or CodebaseGitRepositoryApi.get_release_tag_name(release)
         repo = local_repo
         try:
             release_branch = repo.heads[branch_name]
@@ -417,7 +419,6 @@ def _serialize_github_release_listing_item(release) -> tuple[dict, dict]:
     release_id = str(raw.get("id") or getattr(release, "id", ""))
     tag = raw.get("tag_name") or getattr(release, "tag_name", "") or ""
     name = raw.get("name") or getattr(release, "title", None) or getattr(release, "name", "") or ""
-    version = extract_semver(tag or name or "")
     data = {
         "id": release_id,
         "name": name,
@@ -428,8 +429,8 @@ def _serialize_github_release_listing_item(release) -> tuple[dict, dict]:
         "prerelease": bool(raw.get("prerelease", getattr(release, "prerelease", False))),
         "created_at": raw.get("created_at") or getattr(release, "created_at", None),
         "published_at": raw.get("published_at") or getattr(release, "published_at", None),
-        "has_semantic_versioning": bool(version),
-        "version": version or "",
+        "has_semantic_versioning": bool(extract_semver(tag)),
+        "version": tag,
     }
     return data, raw
 
@@ -560,19 +561,17 @@ class GitHubReleaseImporter:
         ).exists():
             return self.log_failure("Release already exists")
 
-        # determine version number, make sure it doesn't already exist
-        version_number = self.extract_semver(self.sync_state.tag_name or "")
-        if not version_number:
-            version_number = self.extract_semver(self.sync_state.display_name or "")
-        if not version_number and custom_version:
-            version_number = custom_version
-        if not version_number:
-            return self.log_failure("Missing a semantic version number (X.X.X) in the release tag or name")
-        if self.codebase.releases.filter(version_number=version_number).exists():
-            return self.log_failure(f"Release with version {version_number} already exists")
+        version_number = self.sync_state.tag_name or custom_version
+        try:
+            validate_version_label(version_number)
+        except ValidationError as exc:
+            return self.log_failure(str(exc.detail[0]))
 
-        # create a new imported codebase release and link to existing sync state
         with transaction.atomic():
+            # Serialize with publication and initial draft creation.
+            Codebase.objects.select_for_update().get(pk=self.codebase.pk)
+            if self.codebase.releases.filter(version_number=version_number).exists():
+                return self.log_failure(f"Release with version {version_number} already exists")
             release = CodebaseRelease.objects.create(
                 codebase=self.codebase,
                 submitter=self.codebase.submitter,

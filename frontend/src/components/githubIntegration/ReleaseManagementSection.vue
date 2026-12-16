@@ -195,10 +195,10 @@ function buildReleaseAlignment(
   localList: CodebaseReleaseWithGitRefSyncState[],
   githubList: GitHubRelease[]
 ) {
-  const matrix: ReleaseAlignment = {};
+  const matrix: ReleaseAlignment = Object.create(null);
 
   localList.forEach(release => {
-    const version = release.versionNumber;
+    const version = release.gitRefSyncState?.tagName || release.versionNumber;
     if (!version) return;
     matrix[version] = {
       githubRelease: matrix[version]?.githubRelease ?? null,
@@ -207,7 +207,7 @@ function buildReleaseAlignment(
   });
 
   githubList.forEach(release => {
-    const versionOrTagName = release.version || release.tagName;
+    const versionOrTagName = release.tagName || String(release.id);
     matrix[versionOrTagName] = {
       githubRelease: release,
       localRelease: matrix[versionOrTagName]?.localRelease ?? null,
@@ -242,13 +242,6 @@ function buildReleaseAlignment(
   releaseAlignment.value = matrix;
 }
 
-function parseSemver(version: string | undefined | null) {
-  if (!version) return null;
-  const match = version.trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/);
-  if (!match) return null;
-  return match.slice(1).map(n => Number.parseInt(n, 10)) as [number, number, number];
-}
-
 function entryDateMs(entry: ReleaseAlignment[string]) {
   const gh = entry.githubRelease;
   const local = entry.localRelease;
@@ -266,23 +259,9 @@ function sortEntries(matrix: ReleaseAlignment) {
     const [tagA, entryA] = a;
     const [tagB, entryB] = b;
 
-    const semverA = parseSemver(tagA);
-    const semverB = parseSemver(tagB);
     const dateA = entryDateMs(entryA);
     const dateB = entryDateMs(entryB);
-
-    if (semverA && semverB) {
-      if (semverA[0] !== semverB[0]) return semverB[0] - semverA[0];
-      if (semverA[1] !== semverB[1]) return semverB[1] - semverA[1];
-      if (semverA[2] !== semverB[2]) return semverB[2] - semverA[2];
-      if (dateA !== dateB) return dateB - dateA;
-      return tagA.localeCompare(tagB);
-    }
-
-    // Mixed semver/non-semver or both non-semver: order by newest first
     if (dateA !== dateB) return dateB - dateA;
-    if (semverA && !semverB) return -1;
-    if (!semverA && semverB) return 1;
     return tagA.localeCompare(tagB);
   });
 }

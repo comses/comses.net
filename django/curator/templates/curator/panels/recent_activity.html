@@ -28,7 +28,7 @@
     {% if modified_releases %}
         <ul>
             {% for release in modified_releases %}
-                <li><a href="{% url 'library:codebaserelease-detail' identifier=release.codebase.identifier version_number=release.version_number %}">{{ release.codebase.title }} v{{ release.version_number }} (Modified {{ release.last_modified }})</a>. {% include 'curator/panels/submitted_by.html' with obj=release %}</li>
+                <li><a href="{{ release.get_absolute_url }}">{{ release.codebase.title }} v{{ release.version_number }} (Modified {{ release.last_modified }})</a>. {% include 'curator/panels/submitted_by.html' with obj=release %}</li>
             {% endfor %}
         </ul>
     {% else %}

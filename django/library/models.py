@@ -9,7 +9,6 @@ import re
 from string import Template
 import uuid
 import semver
-from packaging.version import Version
 from abc import ABC
 from collections import defaultdict
 from copy import copy
@@ -66,6 +65,13 @@ from .fs import (
     MessageLevels,
 )
 from .metadata import CodeMetaConverter, DataCiteConverter, CitationFileFormatConverter
+from .versions import (
+    VERSION_LABEL_MAX_LENGTH,
+    order_releases,
+    releases_after,
+    validate_version_label,
+    version_url_segment,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -713,11 +719,11 @@ class GitRefSyncState(BaseReleaseSyncState):
     @classmethod
     def latest_release_ref_for_codebase(cls, codebase):
         states = list(
-            cls.objects.filter(release__codebase=codebase)
-            .exclude(built_commit_sha="")
-            .select_related("release")
+            cls.objects.filter(release__codebase=codebase).exclude(built_commit_sha="").select_related("release")
         )
-        return max(states, key=lambda s: Version(s.release.version_number), default=None)
+        states_by_release = {state.release: state for state in states}
+        releases = order_releases(states_by_release)
+        return states_by_release[releases[-1]] if releases else None
 
     @classmethod
     def releases_without_git_ref_sync_state(cls, codebase):
@@ -729,8 +735,7 @@ class GitRefSyncState(BaseReleaseSyncState):
         releases = list(codebase.releases.internal().downloadable().exclude(id__in=built_ids))
         latest_built = cls.latest_release_ref_for_codebase(codebase)
         if latest_built:
-            latest_version = Version(latest_built.release.version_number)
-            releases = [r for r in releases if Version(r.version_number) > latest_version]
+            releases = releases_after(releases, latest_built.release)
         return releases
 
     @classmethod
@@ -794,12 +799,11 @@ class GitRefSyncState(BaseReleaseSyncState):
         releases = codebase.mirrorable_releases()
         latest_built = cls.latest_release_ref_for_codebase(codebase)
         if latest_built:
-            latest_version = Version(latest_built.release.version_number)
+            newer = {release.pk for release in releases_after(releases, latest_built.release)}
             releases = [
-                r
-                for r in releases
-                if (getattr(r, "git_ref_sync_state", None) and r.git_ref_sync_state.built_commit_sha)
-                or Version(r.version_number) > latest_version
+                release
+                for release in releases
+                if release.pk in newer or (release.git_ref_sync_state and release.git_ref_sync_state.built_commit_sha)
             ]
         if not releases:
             return False
@@ -928,7 +932,7 @@ class ImportedReleaseSyncState(BaseReleaseSyncState):
         release_id = str(gh_release_raw.get("id", ""))
         if not release_id:
             raise ValueError("missing github release id")
-        tag_name = gh_release_raw.get("tag_name")
+        tag_name = gh_release_raw.get("tag_name") or ""
         display_name = gh_release_raw.get("name")
         html_url = gh_release_raw.get("html_url")
         download_url = gh_release_raw.get("zipball_url")
@@ -1013,6 +1017,10 @@ class Codebase(index.Indexed, ModeratedContent, ClusterableModel):
     identifier = models.CharField(max_length=128, unique=True)
     doi = models.CharField(max_length=128, unique=True, null=True)
     uuid = models.UUIDField(unique=True, default=uuid.uuid4, editable=False)
+    submission_fingerprint = models.CharField(max_length=64, blank=True, editable=False)
+    submission_draft = models.ForeignKey(
+        "CodebaseRelease", null=True, editable=False, related_name="+", on_delete=models.SET_NULL
+    )
 
     latest_version = models.ForeignKey(
         "CodebaseRelease",
@@ -1330,9 +1338,7 @@ class Codebase(index.Indexed, ModeratedContent, ClusterableModel):
             releases = self.releases.public(**kwargs)
         if internal_only:
             releases = releases.internal()
-        releases_list = list(releases)
-        releases_list.sort(key=lambda r: Version(r.version_number), reverse=not asc)
-        return releases_list
+        return order_releases(releases, reverse=not asc)
 
     def mirrorable_releases(self):
         return self.ordered_releases_list(internal_only=True, download_restriction__isnull=True)
@@ -1447,6 +1453,7 @@ class Codebase(index.Indexed, ModeratedContent, ClusterableModel):
 
     @transaction.atomic
     def get_or_create_draft(self, initial_version: str | None = None, submitter=None):
+        Codebase.objects.select_for_update().get(pk=self.pk)
         existing_draft = self.releases.filter(status=CodebaseRelease.Status.DRAFT).first()
         if existing_draft:
             return existing_draft
@@ -1788,7 +1795,9 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
     embargo_end_date = models.DateTimeField(null=True, blank=True)
     output_data_url = models.URLField(blank=True, help_text=_("Permanent URL to output data from this model."))
     input_data_url = models.URLField(blank=True, help_text=_("Permanent URL to input data for this model."))
-    version_number = models.CharField(max_length=32, help_text=_("semver string, e.g., 1.0.5, see semver.org"))
+    version_number = models.CharField(
+        max_length=VERSION_LABEL_MAX_LENGTH, help_text=_("Author-selected release label, for example 1.0.5 or v2")
+    )
 
     os = models.CharField(max_length=32, choices=OS.choices, blank=True)
     dependencies = models.JSONField(
@@ -1873,12 +1882,16 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         self.share_uuid = uuid.uuid4()
         self.save()
 
+    @property
+    def version_url_segment(self):
+        return version_url_segment(self.version_number)
+
     def get_edit_url(self):
         return reverse(
             "library:codebaserelease-edit",
             kwargs={
                 "identifier": self.codebase.identifier,
-                "version_number": self.version_number,
+                "version_number": self.version_url_segment,
             },
         )
 
@@ -1899,7 +1912,7 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             "library:codebaserelease-detail",
             kwargs={
                 "identifier": self.codebase.identifier,
-                "version_number": self.version_number,
+                "version_number": self.version_url_segment,
             },
         )
 
@@ -1908,7 +1921,7 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             "library:codebaserelease-request-peer-review",
             kwargs={
                 "identifier": self.codebase.identifier,
-                "version_number": self.version_number,
+                "version_number": self.version_url_segment,
             },
         )
 
@@ -1917,27 +1930,21 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             "library:codebaserelease-download",
             kwargs={
                 "identifier": self.codebase.identifier,
-                "version_number": self.version_number,
+                "version_number": self.version_url_segment,
             },
         )
 
     def latest_downloadable_successor(self):
         eligible = CodebaseRelease.objects.downloadable(codebase_id=self.codebase_id)
-        versions = eligible.order_by().values_list("pk", "version_number")
-        latest = max(versions, key=lambda row: Version(row[1]), default=None)
-        if latest is None:
-            return None
-        release_id, version_number = latest
-        if Version(version_number) <= Version(self.version_number):
-            return None
-        return eligible.select_related("codebase").filter(pk=release_id).first()
+        successors = releases_after(eligible.select_related("codebase"), self)
+        return successors[-1] if successors else None
 
     def get_notify_reviewers_of_changes_url(self):
         return reverse(
             "library:codebaserelease-notify-reviewers-of-changes",
             kwargs={
                 "identifier": self.codebase.identifier,
-                "version_number": self.version_number,
+                "version_number": self.version_url_segment,
             },
         )
 
@@ -2017,12 +2024,10 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
 
     @property
     def version_info(self):
-        if self.version_number:
-            try:
-                return semver.parse_version_info(self.version_number)
-            except ValueError:
-                logger.exception("invalid version number: %s", self.version_number)
-        return None
+        try:
+            return semver.parse_version_info(self.version_number)
+        except ValueError:
+            return None
 
     @property
     def share_url(self):
@@ -2039,7 +2044,7 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             "library:codebaserelease-regenerate-share-uuid",
             kwargs={
                 "identifier": self.codebase.identifier,
-                "version_number": self.version_number,
+                "version_number": self.version_url_segment,
             },
         )
 
@@ -2148,18 +2153,10 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         return self.downloads.count()
 
     def get_previous_release(self):
-        return (
-            CodebaseRelease.objects.filter(codebase=self.codebase, version_number__lt=self.version_number)
-            .order_by("-version_number")
-            .first()
-        )
+        return next(iter(releases_after(self.codebase.releases.all(), self, reverse=True)), None)
 
     def get_next_release(self):
-        return (
-            CodebaseRelease.objects.filter(codebase=self.codebase, version_number__gt=self.version_number)
-            .order_by("-version_number")
-            .last()
-        )
+        return next(iter(releases_after(self.codebase.releases.all(), self)), None)
 
     @property
     def title(self):
@@ -2167,7 +2164,10 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
 
     @property
     def archive_filename(self):
-        return f"{slugify(self.codebase.title)}_v{self.version_number}.zip"
+        label = self.version_url_segment
+        if label.startswith("~"):
+            label = slugify(self.version_number) or str(self.pk)
+        return f"{slugify(self.codebase.title)}_v{label}.zip"
 
     @property
     def contributor_names(self):
@@ -2338,7 +2338,7 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             raise ValidationError(
                 {"non_field_errors": [_("The release status changed. Reload the release and try again.")]}
             )
-        if self.live and version_number is None:
+        if self.live and (version_number is None or version_number == self.version_number):
             return
 
         candidate = self._publication_preflight(version_number)
@@ -2425,22 +2425,16 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
     def set_version_number(self, version_number):
         if self.is_published:
             raise ValidationError({"non_field_errors": ["You cannot set the version number on a published release."]})
-        if self.doi and self.first_published_at and version_number != self.version_number:
-            raise ValidationError({"version_number": ["You cannot change the version number of a release with a DOI."]})
+        if version_number != self.version_number:
+            if self.first_published_at:
+                raise ValidationError({"version_number": [_("You cannot change a version label after publication.")]})
+            if self.imported_release_sync_state_id:
+                raise ValidationError({"version_number": [_("This release uses its imported version label.")]})
         try:
-            parsed = semver.parse(version_number)
-            if parsed["prerelease"] or parsed["build"]:
-                raise ValueError
-        except (TypeError, ValueError):
-            raise ValidationError(
-                {"version_number": [_("Enter a semantic version in MAJOR.MINOR.PATCH format.")]}
-            ) from None
-        existing_version_numbers = (
-            self.codebase.releases.exclude(id=self.id)
-            .order_by("version_number")
-            .values_list("version_number", flat=True)
-        )
-        if version_number in existing_version_numbers:
+            validate_version_label(version_number)
+        except ValidationError as exc:
+            raise ValidationError({"version_number": exc.detail}) from exc
+        if self.codebase.releases.filter(version_number=version_number).exclude(pk=self.pk).exists():
             raise ValidationError(
                 {
                     "version_number": [

@@ -54,6 +54,9 @@
       help="Link to your model's version control repository (GitHub, GitLab, BitBucket, etc.). For reference only, you can connect a GitHub repository with the button below, or later on."
     />
     <FormAlert :validation-errors="Object.values(errors)" :server-errors="serverErrors" />
+    <p v-if="existingSubmission" class="mt-2">
+      <a :href="detailUrl(existingSubmission)">Open existing submission</a>
+    </p>
     <div v-if="!asModal" class="d-flex gap-2">
       <button type="submit" class="btn btn-primary" :disabled="isLoading" data-cy="next">
         <i class="fas fa-upload"></i>
@@ -75,6 +78,7 @@
 </template>
 
 <script setup lang="ts">
+import type { AxiosResponse } from "axios";
 import * as yup from "yup";
 import { onBeforeUnmount, onMounted, ref } from "vue";
 import TextField from "@/components/form/TextField.vue";
@@ -83,7 +87,12 @@ import MarkdownField from "@/components/form/MarkdownField.vue";
 import TaggerField from "@/components/form/TaggerField.vue";
 import FormAlert from "@/components/form/FormAlert.vue";
 import { useForm } from "@/composables/form";
-import { type RequestOptions, useCodebaseAPI, useReleaseEditorAPI } from "@/composables/api";
+import {
+  type CodebaseSubmissionResult,
+  type RequestOptions,
+  useCodebaseAPI,
+  useReleaseEditorAPI,
+} from "@/composables/api";
 import { useGitRemotesAPI } from "@/composables/api/git";
 
 const props = withDefaults(
@@ -105,7 +114,6 @@ const emit = defineEmits(["success"]);
 const schema = yup.object().shape({
   title: yup.string().required(),
   description: yup.string().required(),
-  latestVersionNumber: yup.string(),
   replicationText: yup.string(),
   associatedPublicationText: yup.string(),
   referencesText: yup.string(),
@@ -117,6 +125,9 @@ type CodebaseEditFields = yup.InferType<typeof schema>;
 const { data, serverErrors, create, retrieve, update, isLoading, detailUrl } = useCodebaseAPI();
 const { editUrl } = useReleaseEditorAPI();
 const goToGithubConfig = ref(false);
+const submissionId = props.identifier ? undefined : crypto.randomUUID();
+const existingSubmission = ref<string>();
+let initialDraftParams: { initial_version?: string } | undefined;
 
 const showGitHubImportFirst = new URLSearchParams(window.location.search).get("github") === "true";
 
@@ -155,32 +166,34 @@ function githubConfigUrl(identifier: string) {
   return gitDetailUrl("");
 }
 
-function redirectUrl(identifier: string, useGithubConfig: boolean) {
+function redirectUrl({ identifier, draftVersionNumber }: CodebaseSubmissionResult, useGithubConfig: boolean) {
   if (useGithubConfig) return githubConfigUrl(identifier);
   if (props.identifier) return detailUrl(props.identifier);
-  const versionNumber = values.latestVersionNumber || "1.0.0";
-  return editUrl(identifier, versionNumber);
+  return draftVersionNumber ? editUrl(identifier, draftVersionNumber) : detailUrl(identifier);
 }
 
 async function createOrUpdate() {
   const useGithubConfig = goToGithubConfig.value && !props.identifier;
-  const onSuccess = (response: any) => {
-    const destination = useGithubConfig;
+  const onSuccess = (response: AxiosResponse<CodebaseSubmissionResult>) => {
     if (props.asModal) {
       emit("success");
     } else {
-      window.location.href = redirectUrl(response.data.identifier, destination);
+      window.location.href = redirectUrl(response.data, useGithubConfig);
     }
   };
   const requestOptions: RequestOptions = { onSuccess };
-  if (useGithubConfig) {
-    requestOptions.config = { params: { initial_version: "0.0.1" } };
-  }
+  existingSubmission.value = undefined;
   try {
     if (props.identifier) {
       await update(props.identifier, values, requestOptions);
     } else {
-      await create(values, requestOptions);
+      // Keep the draft request stable when a retry changes the destination button.
+      initialDraftParams ??= useGithubConfig ? { initial_version: "0.0.1" } : {};
+      requestOptions.config = { params: initialDraftParams };
+      const response = await create({ ...values, submissionId }, requestOptions);
+      if (response.status === 409 && typeof response.data?.identifier === "string") {
+        existingSubmission.value = response.data.identifier;
+      }
     }
   } finally {
     goToGithubConfig.value = false;

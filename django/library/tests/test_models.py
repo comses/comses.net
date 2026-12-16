@@ -533,7 +533,7 @@ class CodebaseReleaseTest(BaseModelTestCase):
             other_codebase_release.set_version_number("1.0.0")
 
         with self.assertRaises(ValidationError):
-            other_codebase_release.set_version_number("foo-1.0.0")
+            other_codebase_release.set_version_number("foo-1.0.0\n")
 
         other_codebase_release.set_version_number("54.2.0")
         self.assertEqual(other_codebase_release.version_number, "54.2.0")

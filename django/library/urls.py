@@ -5,6 +5,7 @@ from rest_framework.routers import SimpleRouter
 
 from core.settings.defaults import Environment
 from . import views
+from .versions import VERSION_URL_PATTERN
 
 app_name = "library"
 
@@ -135,7 +136,7 @@ urlpatterns = [
         name="version-redirect",
     ),
     re_path(
-        r"^codebases/(?P<identifier>[\w\-.]+)/releases/(?P<version_number>\d+\.\d+\.\d+)/edit/$",
+        rf"^codebases/(?P<identifier>[\w\-.]+)/releases/(?P<version_number>{VERSION_URL_PATTERN})/edit/$",
         views.CodebaseReleaseFormUpdateView.as_view(),
         name="codebaserelease-edit",
     ),

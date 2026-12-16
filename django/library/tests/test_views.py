@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from time import monotonic, sleep
 from unittest.mock import patch
+from uuid import uuid4
 
 from django.conf import settings
 from django.contrib.auth.models import Permission
@@ -248,6 +249,33 @@ class CodebaseViewSetTestCase(BaseViewSetTestCase):
     def test_create(self):
         self.action = "create"
         self.check_create()
+
+    def test_deferred_submission_reuses_draft_with_custom_version(self):
+        self.login(self.submitter)
+        payload = {**self.instance_factory.data_for_create_request(), "submission_id": str(uuid4())}
+        url = Codebase.get_list_url()
+        label = "paper/revision-2"
+
+        for expected_status in (201, 200):
+            response = self.client.post(
+                f"{url}?initial_version={label}", payload, format="json", HTTP_ACCEPT="application/json"
+            )
+            self.assertEqual(response.status_code, expected_status, response.data)
+            self.assertEqual(response.data["draft_version_number"], label)
+
+        codebase = Codebase.objects.get(identifier=response.data["identifier"])
+        draft = codebase.releases.get()
+        self.assertEqual(draft.version_number, label)
+        self.assertEqual(self.client.get(draft.get_edit_url()).status_code, 200)
+        files_url = draft.get_fs_api().get_originals_list_url(FileCategories.code)
+        self.assertEqual(self.client.get(files_url, HTTP_ACCEPT="application/json").status_code, 200)
+
+        conflict = self.client.post(
+            f"{url}?initial_version=paper/revision-3", payload, format="json", HTTP_ACCEPT="application/json"
+        )
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.data["identifier"], codebase.identifier)
+        self.assertEqual(codebase.releases.count(), 1)
 
     def test_list(self):
         self.action = "list"

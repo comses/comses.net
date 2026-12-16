@@ -1,10 +1,12 @@
 import hashlib
 import hmac
 import json
+import uuid
 from allauth.socialaccount.models import SocialAccount
 from django.forms import Form
 from django.conf import settings
 from django.contrib import messages
+from django.contrib.auth import get_user_model
 from django.contrib.auth.mixins import PermissionRequiredMixin, LoginRequiredMixin
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
@@ -65,7 +67,6 @@ from .github_integration import (
     get_github_installation_status,
     list_github_releases_for_remote,
     GitHubApi,
-    extract_semver,
 )
 from .forms import (
     PeerReviewerFeedbackReviewerForm,
@@ -99,12 +100,14 @@ from .models import (
 )
 from wagtail.models import Site
 from .models import GitRefSyncState, ImportedReleaseSyncState
+from .versions import VERSION_URL_PATTERN, order_releases, validate_version_label, version_from_url
 from .permissions import (
     CodebaseReleaseUnpublishedFilePermissions,
     GitHubIntegrationPermission,
 )
 from .serializers import (
     CodebaseGitRemoteSerializer,
+    CodebaseCreateSerializer,
     CodebaseSerializer,
     CodebaseReleaseSerializer,
     CodebaseReleaseWithGitRefSyncStateSerializer,
@@ -139,7 +142,6 @@ from .tasks import (
 
 import logging
 import pathlib
-from packaging.version import Version
 
 logger = logging.getLogger(__name__)
 
@@ -577,11 +579,51 @@ class CodebaseViewSet(SpamCatcherViewSetMixin, HtmlActionRendererMixin, CommonVi
             queryset = queryset.select_for_update(of=("self",))
         return queryset
 
-    def perform_create(self, serializer):
-        super().perform_create(serializer)
-        codebase = serializer.instance
-        initial_version = self.request.query_params.get("initial_version")
-        return codebase.get_or_create_draft(initial_version=initial_version, submitter=self.request.user)
+    def get_serializer_class(self):
+        if self.action == "create":
+            return CodebaseCreateSerializer
+        return super().get_serializer_class()
+
+    @transaction.atomic
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        submission_id = serializer.validated_data.pop("submission_id", None)
+        initial_version = serializer.validated_data.pop("initial_version")
+        save_kwargs = {}
+        if submission_id is not None:
+            # Scope retries to the submitter and serialize the first insert with its initial draft.
+            codebase_uuid = uuid.uuid5(uuid.NAMESPACE_URL, f"comses:codebase:{request.user.pk}:{submission_id}")
+            get_user_model().objects.select_for_update().get(pk=request.user.pk)
+            existing = (
+                Codebase.objects.filter(uuid=codebase_uuid, submitter=request.user)
+                .select_related("submission_draft")
+                .first()
+            )
+            fingerprint = serializer.fingerprint(initial_version)
+            if existing is not None:
+                if existing.submission_fingerprint != fingerprint:
+                    detail = (
+                        "This submission ID was already used with different form values. "
+                        "Open the existing submission to make changes."
+                        if existing.submission_fingerprint
+                        else "The original form values are unavailable. Open the existing submission to continue."
+                    )
+                    return Response(
+                        {"detail": detail, "identifier": existing.identifier}, status=status.HTTP_409_CONFLICT
+                    )
+                return Response(self.get_serializer(existing).data)
+            save_kwargs = {"uuid": codebase_uuid, "submission_fingerprint": fingerprint}
+
+        codebase = serializer.save(**save_kwargs)
+        codebase.submission_draft = codebase.get_or_create_draft(
+            initial_version=initial_version, submitter=request.user
+        )
+        codebase.save(rebuild_metadata=False, update_fields=["submission_draft"])
+        self.handle_spam_detection(serializer)
+        return Response(
+            serializer.data, status=status.HTTP_201_CREATED, headers=self.get_success_headers(serializer.data)
+        )
 
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -741,8 +783,7 @@ class CodebaseGitRemoteViewSet(
         """Return all local releases for this codebase with git ref sync states."""
         codebase = self.get_codebase()
         qs = CodebaseRelease.objects.filter(codebase=codebase).select_related("codebase", "git_ref_sync_state")
-        releases = list(qs)
-        releases.sort(key=lambda r: Version(r.version_number), reverse=True)
+        releases = order_releases(qs, reverse=True)
         serializer = CodebaseReleaseWithGitRefSyncStateSerializer(
             releases, many=True, context=self.get_serializer_context()
         )
@@ -772,7 +813,7 @@ class CodebaseGitRemoteViewSet(
 
         body params:
         - github_release_id: str | int (required)
-        - custom_version: str (optional) when the release tag/name has no semver
+        - custom_version: str (optional) when the release has no tag
         """
         queryset = self.get_queryset()
         active_remote = queryset.filter(is_active=True).first()
@@ -781,22 +822,18 @@ class CodebaseGitRemoteViewSet(
         github_release_id = request.data.get("github_release_id")
         if not github_release_id:
             raise ValidationError("'github_release_id' is required")
-        custom_version = request.data.get("custom_version")
-        if custom_version is not None:
-            if not isinstance(custom_version, str):
-                raise ValidationError("'custom_version' must be a semantic version like X.Y.Z")
-            candidate = custom_version.strip()
-            parsed_version = extract_semver(candidate)
-            is_exact_semver = parsed_version and (candidate == parsed_version or candidate == f"v{parsed_version}")
-            if not is_exact_semver:
-                raise ValidationError("'custom_version' must be a semantic version like X.Y.Z")
-            custom_version = parsed_version
         # require existing sync state
         sync_state = ImportedReleaseSyncState.objects.filter(
             remote=active_remote, github_release_id=str(github_release_id)
         ).first()
         if not sync_state:
             raise ValidationError("Import not prepared. refresh GitHub releases and try again.")
+        custom_version = request.data.get("custom_version") if not sync_state.tag_name else None
+        if custom_version is not None:
+            try:
+                validate_version_label(custom_version)
+            except ValidationError as exc:
+                raise ValidationError({"custom_version": exc.detail}) from exc
         if sync_state.status == ImportedReleaseSyncState.Status.RUNNING:
             raise ValidationError("GitHub release import is already in progress")
         # mark as RUNNING and dispatch import task
@@ -1033,12 +1070,7 @@ class CodebaseReleaseDraftView(PermissionRequiredMixin, View):
         identifier = kwargs["identifier"]
         codebase = get_object_or_404(Codebase, identifier=identifier)
         codebase_release = codebase.get_or_create_draft(submitter=self.request.user)
-        version_number = codebase_release.version_number
-        return redirect(
-            "library:codebaserelease-edit",
-            identifier=identifier,
-            version_number=version_number,
-        )
+        return redirect(codebase_release.get_edit_url())
 
 
 class CodebaseFormCreateView(FormCreateView):
@@ -1163,7 +1195,7 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
     )
     namespace = "library/codebases/releases"
     lookup_field = "version_number"
-    lookup_value_regex = r"\d+\.\d+\.\d+"
+    lookup_value_regex = VERSION_URL_PATTERN
 
     queryset = CodebaseRelease.objects.with_platforms().with_programming_languages()
     pagination_class = SmallResultSetPagination
@@ -1239,7 +1271,12 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
         if self.action in ("update", "partial_update", "contributors", "publish"):
             # Parent updates also rebuild release metadata. Always lock parent before release.
             get_object_or_404(Codebase.objects.select_for_update(), identifier=self.kwargs["identifier"])
-        return super().get_object()
+        release = get_object_or_404(
+            self.filter_queryset(self.get_queryset()),
+            version_number=version_from_url(self.kwargs["version_number"]),
+        )
+        self.check_object_permissions(self.request, release)
+        return release
 
     def get_queryset(self):
         resolved = resolve(self.request.path)
@@ -1473,7 +1510,7 @@ class BaseCodebaseReleaseFilesViewSet(viewsets.GenericViewSet):
         return "".join(
             [
                 r"codebases/(?P<identifier>[\w\-.]+)",
-                r"/releases/(?P<version_number>\d+\.\d+\.\d+)",
+                rf"/releases/(?P<version_number>{VERSION_URL_PATTERN})",
                 r"/files/{}/(?P<category>{})".format(cls.stage.name, "|".join(c.name for c in FileCategories)),
             ]
         )
@@ -1521,7 +1558,7 @@ class BaseCodebaseReleaseFilesViewSet(viewsets.GenericViewSet):
         parser_context = self.get_parser_context(self.request)
         kwargs = parser_context["kwargs"]
         identifier = kwargs["identifier"]
-        version_number = kwargs["version_number"]
+        version_number = version_from_url(kwargs["version_number"])
         obj = get_object_or_404(queryset, codebase__identifier=identifier, version_number=version_number)
 
         # May raise a permission denied
@@ -1625,7 +1662,7 @@ class CodebaseReleaseFormUpdateView(FormUpdateView):
 
     def get_object(self, queryset=None):
         identifier = self.kwargs["identifier"]
-        version_number = self.kwargs["version_number"]
+        version_number = version_from_url(self.kwargs["version_number"])
         return get_object_or_404(
             queryset or CodebaseRelease,
             version_number=version_number,

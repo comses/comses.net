@@ -17,16 +17,16 @@
         it so you can address any reviewer concerns that may include changes to the files associated
         with your release.
       </p>
-      <p>
-        You must assign a <em>semantic version number</em> to this release when you publish it. We
-        recommend the <a target="_blank" href="https://semver.org">semantic versioning</a> standard
-        which splits a version number into three parts: major, minor and patch. For example, version
-        2.7.18 has major version 2, minor version 7, and patch version 18. Increase the
-        <i>major</i> version (leftmost number) if this new release is backwards incompatible with
-        the previous release. Increase the <i>minor</i> version (middle number) if this release
-        introduced new features but is still backwards compatible. Increase the <i>patch</i> version
-        (rightmost number) if this release only contains bug fixes and is still backwards compatible
-        (without the bugs).
+      <p v-if="store.release.importedReleaseSyncState">
+        This release will be published with the version label
+        <strong>{{ store.release.versionNumber }}</strong
+        >.
+      </p>
+      <p v-else>
+        Choose a unique version label for this release. You can use your own scheme, such as
+        <code>v2</code> or <code>2026.12</code>. If you need a scheme, we suggest
+        <a target="_blank" href="https://semver.org">semantic versioning</a>, such as
+        <code>1.0.0</code>. The label is fixed after publication.
       </p>
       <p>
         We also recommend that you include a screenshot or other representative image of your model
@@ -37,17 +37,9 @@
         <TextField
           v-if="!store.release.importedReleaseSyncState"
           name="versionNumber"
-          label="Version Number"
-          help=""
+          label="Version label"
           required
-        >
-          <template #help>
-            <small class="form-text text-muted" aria-describedby="versionNumber">
-              <a target="_blank" href="https://semver.org/">more info on semantic versioning</a>
-            </small>
-            <small class="form-text text-muted"> </small>
-          </template>
-        </TextField>
+        />
         <FormAlert :validation-errors="Object.values(errors)" :server-errors="serverErrors" />
       </form>
       <div
@@ -94,10 +86,9 @@ const schema = yup.object().shape({
   versionNumber: yup
     .string()
     .required()
-    .matches(
-      /\d+\.\d+\.\d+/,
-      "Not a valid semantic version string. Must be in MAJOR.MINOR.PATCH format."
-    ),
+    .test("no-surrounding-whitespace", "Remove whitespace around the version label.", value => {
+      return value === value?.trim();
+    }),
 });
 type PublishFields = yup.InferType<typeof schema>;
 
