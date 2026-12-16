@@ -327,8 +327,11 @@ clean_deploy: clean
 
 .PHONY: test test-prebuilt
 test: build
+	$(COMPOSE) run --quiet-pull --rm server /code/deploy/test.sh $(TEST_ARGS)
+
 test-prebuilt: docker-compose.yml secrets $(COMPOSE_STORAGE_PREREQUISITES)
-test test-prebuilt:
+	@config=$$($(COMPOSE) config --format json) && \
+	printf '%s\n' "$$config" | python3 "$(DEPLOY_SCRIPTS_DIR)/check-prebuilt-images" $(DOCKER)
 	$(COMPOSE) run --quiet-pull --rm server /code/deploy/test.sh $(TEST_ARGS)
 
 # e2e testing setup

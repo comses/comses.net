@@ -53,6 +53,7 @@ class MakefileContractTests(unittest.TestCase):
         shutil.copy(FAKE_PREFLIGHT, scripts / "storage-preflight")
         shutil.copy(ROOT / "deploy/scripts/storage-layout.sh", scripts / "storage-layout.sh")
         shutil.copy(FAKE_NOOP, scripts / "envreplace")
+        shutil.copy(ROOT / "deploy/scripts/check-prebuilt-images", scripts / "check-prebuilt-images")
         (scripts / "storage-preflight").chmod(0o755)
         (scripts / "envreplace").chmod(0o755)
         ownership = scripts / "deploy-preflight"
@@ -106,6 +107,7 @@ class MakefileContractTests(unittest.TestCase):
         for name in (
             "DOCKER_BUILD_FLAGS",
             "FAKE_RENDER_FAIL",
+            "FAKE_MISSING_IMAGE",
             "FAKE_REDIS_RUNNING",
             "FAKE_REDIS_SAVE_FAIL",
             "FAKE_REDIS_SAVE_RESPONSE",
@@ -205,6 +207,25 @@ class MakefileContractTests(unittest.TestCase):
                 if target == "e2e-prebuilt":
                     self.assertIn("e2e.yml", runtime)
                     self.assertIn("--no-build", runtime)
+                else:
+                    runtime_index = invocations.index(runtime)
+                    self.assertEqual(
+                        invocations[runtime_index - 2:runtime_index],
+                        [
+                            ["image", "inspect", "fixture/server:test"],
+                            ["image", "inspect", "existing-stack-vite"],
+                        ],
+                    )
+
+    def test_test_prebuilt_fails_before_run_when_an_image_is_missing(self):
+        result, records = self.run_make(
+            "test-prebuilt", "test",
+            environment={"FAKE_MISSING_IMAGE": "existing-stack-vite"},
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Compose service 'vite': existing-stack-vite", result.stderr)
+        self.assertFalse(any("run" in record["args"] for record in records))
 
     def test_deploy_pins_configuration_despite_discovery_overrides(self):
         (self.project / "docker-compose.override.yml").write_text(

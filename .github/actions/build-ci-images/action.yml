@@ -19,7 +19,7 @@ runs:
           e2e) compose+=(-f e2e.yml) ;;
           *) echo "::error::Unknown CI suite: $CI_SUITE"; exit 1 ;;
         esac
-        "${compose[@]}" build --print server vite > .ci-compose-bake.json
+        "${compose[@]}" build --print > .ci-compose-bake.json
 
     - name: configure the Docker Hub pull-through cache
       shell: bash

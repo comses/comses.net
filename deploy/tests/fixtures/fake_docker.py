@@ -78,9 +78,21 @@ if os.environ.get("FAKE_PREFLIGHT_CONFIG"):
     raise SystemExit(0)
 
 if "config" in command:
-    print("services: {}")
+    if "--format" in command:
+        print(json.dumps({
+            "name": os.environ["COMPOSE_PROJECT_NAME"],
+            "services": {
+                "server": {"build": {"context": "./django"}, "image": "fixture/server:test"},
+                "vite": {"build": {"context": "./frontend"}},
+                "db": {"image": "postgres:16"},
+            },
+        }))
+    else:
+        print("services: {}")
     if os.environ.get("FAKE_RENDER_FAIL"):
         raise SystemExit(23)
+elif command[:2] == ["image", "inspect"]:
+    raise SystemExit(command[2] == os.environ.get("FAKE_MISSING_IMAGE"))
 elif command[:4] == ["ps", "--status", "running", "--services"]:
     count = increment(os.environ["FAKE_DOCKER_PS_COUNT"])
     if count == 1 and os.environ.get("FAKE_REDIS_RUNNING", "1") == "1":
