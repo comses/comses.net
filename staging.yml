@@ -8,7 +8,6 @@ services:
     environment:
       - cluster.name=es-docker-cluster
       - discovery.seed_hosts=es02
-      - cluster.initial_master_nodes=elasticsearch,es02
     volumes:
       - type: bind
         source: ${COMSES_SHARED_ROOT:-./docker/shared}/elasticsearch/v9/primary
@@ -25,7 +24,6 @@ services:
       - node.name=es02
       - cluster.name=es-docker-cluster
       - discovery.seed_hosts=elasticsearch
-      - cluster.initial_master_nodes=elasticsearch,es02
       - bootstrap.memory_lock=true
       - xpack.security.enabled=false
       - xpack.security.autoconfiguration.enabled=false
@@ -59,6 +57,7 @@ services:
         bind:
           create_host_path: false
   vite:
+    profiles: [assets]
     build:
       context: ./frontend
       target: build
@@ -132,10 +131,8 @@ services:
     ports:
       - "127.0.0.1:9191:9191" # uWSGI stats server
     depends_on:
-      vite:
-        condition: service_completed_successfully
-      elasticsearch:
-        condition: service_healthy
+      es02:
+        condition: service_started
 volumes:
   sockets:
     driver: local

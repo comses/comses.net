@@ -315,7 +315,10 @@ Add `--apply --phase <name>` to run one phase:
 3. `inspect`: Pull the release-selected data-service images, record versions and
    image IDs/digests, check exact seed identity and inspect dump compatibility.
 4. `restore`: Require `--confirm-target <same-target-id>`, recheck image/seed
-   identities, start only the data services, and invoke existing `inv borg.restore`
+   identities, and start only the data services. When both Elasticsearch data
+   directories are empty, start them with `deploy/elasticsearch-bootstrap.yml`.
+   Wait for both nodes to join, recreate them with the normal configuration,
+   and verify that the cluster UUID survived. Then invoke `inv borg.restore`
    with the explicit archive and `--force`. That command verifies archive data,
    extracts on `/shared`, restores the database, applies migrations and restores
    library/media/repository files. It is destructive to this target.
@@ -334,6 +337,9 @@ partial state and renewing target confirmation. Retry can overwrite target data
 and previous-file recovery directories. A host-level advisory lock serializes this
 workflow; the existing application backup lock still protects actual restoration.
 Other container users and operators must respect the exclusive window too.
+On retry, existing Elasticsearch container configuration is reused for the initial
+start if either data directory contains state. Preserve both data directories and
+the provisioning containers while investigating an interrupted bootstrap.
 
 Every one-off container bypasses image init, disables stdin/TTY and uses the
 operator-only settings. Cron and the Huey consumer never start; Huey immediate
