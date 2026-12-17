@@ -325,8 +325,13 @@ clean:
 clean_deploy: clean
 	+@$(MAKE) deploy
 
-.PHONY: test
+.PHONY: test test-prebuilt
 test: build
+	$(COMPOSE) run --quiet-pull --rm server /code/deploy/test.sh $(TEST_ARGS)
+
+test-prebuilt: docker-compose.yml secrets $(COMPOSE_STORAGE_PREREQUISITES)
+	@config=$$($(COMPOSE) config --format json) && \
+	printf '%s\n' "$$config" | python3 "$(DEPLOY_SCRIPTS_DIR)/check-prebuilt-images" $(DOCKER)
 	$(COMPOSE) run --quiet-pull --rm server /code/deploy/test.sh $(TEST_ARGS)
 
 # e2e testing setup
@@ -340,10 +345,13 @@ $(E2E_REPO_PATH):
 	wget -c --no-check-certificate ${BORG_REPO_URL} -P $(E2E_BACKUPS_PATH)
 	tar -Jxf $(E2E_BACKUPS_PATH)/repo.tar.xz -C $(E2E_BACKUPS_PATH)
 
-.PHONY: e2e
-e2e: docker-compose.yml secrets $(DOCKER_SHARED_DIR) $(E2E_REPO_PATH)
+.PHONY: e2e e2e-build e2e-prebuilt
+e2e: e2e-build
+e2e-build e2e-prebuilt: docker-compose.yml secrets $(DOCKER_SHARED_DIR) $(E2E_REPO_PATH)
+e2e-build:
 	$(COMPOSE_BASE) -f docker-compose.yml -f e2e.yml build -q
-	$(COMPOSE_BASE) -f docker-compose.yml -f e2e.yml up -d --quiet-pull
+e2e e2e-prebuilt:
+	$(COMPOSE_BASE) -f docker-compose.yml -f e2e.yml up --no-build -d --quiet-pull
 	$(SLEEP) 42
 	$(COMPOSE_BASE) -f docker-compose.yml -f e2e.yml exec server bash -c "\
 		inv borg.restore --force && \

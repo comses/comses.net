@@ -1,0 +1,59 @@
+name: Build CI images
+description: Build Compose images with shared GitHub Actions layer caches.
+inputs:
+  suite:
+    description: Compose variant to build (django or e2e).
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: render Compose build plan
+      shell: bash
+      env:
+        CI_SUITE: ${{ inputs.suite }}
+      run: |
+        make docker-compose.yml secrets
+        compose=(docker compose -f docker-compose.yml)
+        case "$CI_SUITE" in
+          django) ;;
+          e2e) compose+=(-f e2e.yml) ;;
+          *) echo "::error::Unknown CI suite: $CI_SUITE"; exit 1 ;;
+        esac
+        "${compose[@]}" build --print > .ci-compose-bake.json
+
+    - name: configure the Docker Hub pull-through cache
+      shell: bash
+      run: |
+        config=/etc/docker/daemon.json
+        staged=$(mktemp)
+        trap 'rm -f "$staged"' EXIT
+        {
+          if sudo test -f "$config"; then
+            sudo cat "$config"
+          else
+            printf '{}\n'
+          fi
+        } | jq '
+          .["registry-mirrors"] =
+            (["https://mirror.gcr.io"] + ((.["registry-mirrors"] // []) | map(select(. != "https://mirror.gcr.io"))))
+        ' > "$staged"
+        sudo dockerd --validate --config-file "$staged"
+        sudo install -m 0600 "$staged" "$config"
+        sudo systemctl restart docker
+
+    # The hosted runner uses the containerd image store, so its default
+    # builder can use the GHA cache without pulling a BuildKit daemon.
+    - name: build and load Compose images
+      uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+      env:
+        BUILDKIT_PROGRESS: plain
+        DOCKER_BUILD_RECORD_UPLOAD: "false"
+      with:
+        source: .
+        files: |
+          .ci-compose-bake.json
+          .github/actions/build-ci-images/cache.hcl
+        vars: |
+          CI_EXPORT_BUILD_CACHE=${{ inputs.suite == 'django' }}
+        pull: true
+        load: true
