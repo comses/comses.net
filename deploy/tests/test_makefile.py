@@ -692,6 +692,14 @@ class ComposeRuntimeContractTests(unittest.TestCase):
                     msg=result.stdout + result.stderr,
                 )
 
+    def test_e2e_runs_web_server_with_ci_test_overlay(self):
+        test = self.render(("test.yml",))["server"]
+        e2e = self.render(("test.yml", "e2e.yml"))["server"]
+
+        self.assertEqual(test["command"], ["/code/deploy/test.sh"])
+        self.assertEqual(e2e["command"], ["/code/deploy/dev.sh"])
+        self.assertEqual(e2e["environment"]["DJANGO_SETTINGS_MODULE"], "core.settings.e2e")
+
     def test_e2e_and_recovery_hold_worker_and_scheduler(self):
         test = self.render(("test.yml",))
         self.assertNotIn("worker", test)

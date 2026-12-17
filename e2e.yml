@@ -37,6 +37,7 @@ services:
       - ./frontend:/code
       - /code/node_modules
   server:
+    command: ["/code/deploy/dev.sh"]
     depends_on:
       db:
         condition: service_started
