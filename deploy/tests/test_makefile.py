@@ -193,6 +193,39 @@ class MakefileContractTests(unittest.TestCase):
                         "application recreated retired Borg push secrets",
                     )
 
+    def test_restore_checks_guards_before_replacing_repository(self):
+        (self.project / "build").mkdir()
+        (self.project / "build/repo.tar.xz").touch()
+        (self.shared / "backups/repo").mkdir(parents=True)
+        # Record privileged operations without touching the repository fixture.
+        sudo = self.root / "sudo"
+        shutil.copy(FAKE_DOCKER, sudo)
+        sudo.chmod(0o755)
+        cases = [
+            ({"FAKE_CLEAN_DATABASE": "true"}, "CLEAN_DATABASE"),
+            ({"FAKE_PS_EXIT": "1"}, None),
+        ]
+        for writer in ("server", "worker", "scheduler"):
+            cases.append(({"FAKE_ACTIVE_SERVICES": f"db\n{writer}"}, writer))
+        for environment, message in cases:
+            with self.subTest(environment=environment):
+                result, records = self.run_make(
+                    "restore", "dev", check=False,
+                    environment={"PATH": f"{self.root}:{os.environ['PATH']}", **environment},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                if message:
+                    self.assertIn(message, result.stderr)
+                commands = self.assert_compose_prefix(records)
+                self.assertFalse(any(cmd[0] in ("mv", "tar", "up", "run") for cmd in commands))
+
+        _, records = self.run_make(
+            "restore", "dev", environment={"PATH": f"{self.root}:{os.environ['PATH']}"},
+        )
+        commands = self.assert_compose_prefix(records)
+        self.assertEqual([cmd[0] for cmd in commands[-5:]], ["mv", "tar", "up", "run", "up"])
+        self.assertIn("borg.restore", commands[-2])
+
     def test_prebuilt_ci_targets_start_services_without_rebuilding(self):
         (self.shared / "e2e/backups/repo").mkdir(parents=True)
         expected_commands = {
@@ -709,6 +742,29 @@ class ComposeRuntimeContractTests(unittest.TestCase):
                     0,
                     msg=result.stdout + result.stderr,
                 )
+
+    def test_verify_container_storage_checks_services_in_rendered_test_stack(self):
+        services = self.render(("test.yml",))
+        (self.root / "config.mk").touch()
+        (self.root / "deploy").symlink_to(ROOT / "deploy", target_is_directory=True)
+        log = self.root / "docker.jsonl"
+        subprocess.run(
+            [
+                "make", "-f", str(ROOT / "Makefile"), "-o", "docker-compose.yml",
+                "verify-container-storage", "DEPLOY_ENVIRONMENT=test",
+                f"DOCKER=python3 {FAKE_DOCKER}",
+                f"DEPLOY_SCRIPTS_DIR={ROOT / 'deploy/scripts'}",
+            ],
+            cwd=self.root,
+            env=self.environment | {
+                "FAKE_DOCKER_LOG": str(log),
+                "FAKE_COMPOSE_SERVICES": " ".join(services),
+            },
+            capture_output=True, text=True, check=True,
+        )
+        commands = [json.loads(line)["args"] for line in log.read_text().splitlines()]
+        checked = [cmd[cmd.index("--entrypoint") + 2] for cmd in commands if "run" in cmd]
+        self.assertCountEqual(checked, ["server", "db"])
 
     def test_e2e_runs_web_server_with_ci_test_overlay(self):
         test = self.render(("test.yml",))["server"]

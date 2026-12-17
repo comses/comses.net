@@ -298,8 +298,11 @@ verify-compose-storage: docker-compose.yml
 
 .PHONY: verify-container-storage
 verify-container-storage: verify-compose-storage
-	@for service in server worker scheduler; do \
-		$(COMPOSE) run --rm --no-deps --entrypoint sh $$service -c 'grep -F " /shared " /proc/mounts && grep -F " /shared/logs " /proc/mounts && test -d /shared/backups && test ! -e /shared/postgres' || exit 1; \
+	@set -eu; \
+	services=$$($(COMPOSE) config --services); \
+	for service in $$services; do \
+		case "$$service" in server|worker|scheduler) ;; *) continue ;; esac; \
+		$(COMPOSE) run --rm --no-deps --entrypoint sh $$service -c 'grep -F " /shared " /proc/mounts && grep -F " /shared/logs " /proc/mounts && test -d /shared/backups && test ! -e /shared/postgres'; \
 	done
 	$(COMPOSE) run --rm --no-deps --entrypoint sh db -c 'grep -F " /var/lib/postgresql/data " /proc/mounts'
 ifneq ($(filter staging prod,$(DEPLOY_ENVIRONMENT)),)
@@ -312,6 +315,17 @@ $(REPO_BACKUPS_PATH):
 
 .PHONY: restore
 restore: build $(BORG_REPO_PATH) | $(REPO_BACKUPS_PATH)
+	@set -eu; \
+	clean=$$($(COMPOSE) config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["services"]["server"]["environment"].get("CLEAN_DATABASE", ""))'); \
+	if [ "$$clean" = true ]; then \
+		echo "Set CLEAN_DATABASE=false before restoring to preserve the restored database." >&2; exit 1; \
+	fi; \
+	active=$$($(COMPOSE) ps --services --status running --status paused --status restarting); \
+	for service in $$active; do \
+		case "$$service" in server|worker|scheduler) \
+			echo "Stop $$service before restoring the database and shared files." >&2; exit 1 ;; \
+		esac; \
+	done
 	@stamp=$$(date -u +%Y%m%dT%H%M%SZ); \
 	if [ -e $(REPO_BACKUPS_PATH)/repo ]; then \
 		preserved=$(REPO_BACKUPS_PATH)/repo.pre-restore.$$stamp; \

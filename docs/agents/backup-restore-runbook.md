@@ -210,6 +210,8 @@ or from `BORG_REPO_URL` when that file is absent:
 make restore
 ```
 
+Set `CLEAN_DATABASE=false` and stop the server, worker, and scheduler before
+restoring. The target checks both conditions before replacing the repository.
 It preserves an existing local Borg repository under a timestamped name,
 extracts the package into `docker/shared/backups`, starts the database, and runs
 the full restore in a one-off container before starting the application

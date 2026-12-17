@@ -196,10 +196,12 @@ What it does:
 1.  Runs build prerequisites and ensures generated compose/config artifacts exist.
 2.  Uses `build/repo.tar.xz` if present, otherwise downloads it from
     `BORG_REPO_URL` to that path.
-3.  Renames any existing `docker/shared/backups/repo` beside the repository with
+3.  Checks that `CLEAN_DATABASE` is disabled and the server, worker, and scheduler
+    are stopped, then renames any existing `docker/shared/backups/repo` beside the repository with
     a timestamp for safety (remaining on durable storage).
 4.  Extracts the selected backup archive into `docker/shared/backups/`.
-5.  Starts services and runs `docker compose exec server inv borg.restore`.
+5.  Starts PostgreSQL, runs `inv borg.restore` in a one-off server container,
+    and starts the application services after the restore succeeds.
 
 Set or update restore source in `config.mk`:
 
