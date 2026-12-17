@@ -1,0 +1,9 @@
+SHELL=/bin/sh
+PATH=/home/comses/virtualenvs/comses.venv/bin:/usr/lib/postgresql/16/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+VIRTUAL_ENV=/home/comses/virtualenvs/comses.venv
+TZ=Etc/UTC
+MAILTO=
+
+17 * * * * root /usr/local/bin/comses-cron-run run-parts --report /code/deploy/cron.hourly
+25 6 * * * root /usr/local/bin/comses-cron-run run-parts --report /code/deploy/cron.daily
+47 6 * * 0 root /usr/local/bin/comses-cron-run run-parts --report /code/deploy/cron.weekly

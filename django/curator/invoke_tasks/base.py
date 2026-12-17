@@ -1,5 +1,7 @@
 """Tasks that are not namespaced go here"""
 
+from importlib.util import find_spec
+
 from invoke import task, call
 from django.conf import settings
 from core.utils import confirm
@@ -56,11 +58,9 @@ def quality_check_openabm_files_with_db(ctx):
 
 @task
 def sh(ctx, print_sql=False):
-    dj(
-        ctx,
-        "shell_plus --ipython{}".format(" --print-sql" if print_sql else ""),
-        pty=True,
-    )
+    interface = "--ipython" if find_spec("IPython") else "--plain"
+    sql_option = " --print-sql" if print_sql else ""
+    dj(ctx, f"shell_plus {interface}{sql_option}", pty=True)
 
 
 @task

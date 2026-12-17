@@ -1,7 +1,6 @@
 ARG REQUIREMENTS_FILE=requirements-dev.txt
-ARG RUN_SCRIPT=./deploy/dev.sh
 ARG UBUNTU_MIRROR=archive.ubuntu.com
-ARG BASE_IMAGE=phusion/baseimage:noble-1.0.2
+ARG BASE_IMAGE=ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 
 FROM ${BASE_IMAGE} AS base
 
@@ -11,21 +10,29 @@ ENV VIRTUAL_ENV=/home/comses/virtualenvs/comses.venv
 # FIXME: this gets overridden by values in .env
 ENV PATH=/usr/lib/postgresql/16/bin:${VIRTUAL_ENV}/bin:$PATH
 
-RUN if [ "$UBUNTU_APT_HTTPS" = true ]; then \
+# The official Ubuntu image needs a CA bundle before APT can use HTTPS.
+RUN --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    set -eu; \
+    rm -f /etc/apt/apt.conf.d/docker-clean; \
+    echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache; \
+    if [ "$UBUNTU_APT_HTTPS" = true ]; then \
+        if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then \
+            apt-get -qq update; \
+            DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends ca-certificates; \
+        fi; \
         find /etc/apt -maxdepth 2 -type f \( -name sources.list -o -name '*.list' -o -name '*.sources' \) \
             -exec sed -i -E 's@http://((archive|security)\.ubuntu\.com/ubuntu)@https://\1@g' {} +; \
-    fi \
-    && rm -f /etc/apt/apt.conf.d/docker-clean \
-    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+    fi; \
+    sed -i "s|archive\.ubuntu\.com|${UBUNTU_MIRROR}|g" /etc/apt/sources.list.d/ubuntu.sources
 
 FROM base AS builder
 
 RUN --mount=type=cache,target=/var/lib/apt,sharing=locked \
     --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    DEBIAN_FRONTEND=noninteractive \
-    sed -i "s|archive.ubuntu.com|${UBUNTU_MIRROR}|" /etc/apt/sources.list \
-        && apt-get -qq update \
-        && apt-get -qq install -y --no-install-recommends -o=Dpkg::Use-Pty=0 \
+    export DEBIAN_FRONTEND=noninteractive && \
+    apt-get -qq update && \
+    apt-get -qq install -y --no-install-recommends -o=Dpkg::Use-Pty=0 \
         build-essential \
         ca-certificates \
         git \
@@ -58,17 +65,17 @@ FROM base AS runtime
 
 RUN --mount=type=cache,target=/var/lib/apt,sharing=locked \
     --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    DEBIAN_FRONTEND=noninteractive \
-    sed -i "s|archive.ubuntu.com|${UBUNTU_MIRROR}|" /etc/apt/sources.list \
-        && apt-get -qq update \
-        && apt-get -qq install -y --no-install-recommends -o=Dpkg::Use-Pty=0 postgresql-common \
+    export DEBIAN_FRONTEND=noninteractive && \
+    apt-get -qq update && \
+    apt-get -qq install -y --no-install-recommends -o=Dpkg::Use-Pty=0 \
+        ca-certificates \
+        curl \
+        postgresql-common \
         && yes | /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh \
         && apt-get -qq update \
         && apt-get -qq install -y --no-install-recommends -o=Dpkg::Use-Pty=0 \
-        ca-certificates \
         clamav \
-        clamav-daemon \
-        curl \
+        cron \
         git \
         libacl1 \
         libgeoip1 \
@@ -83,11 +90,14 @@ RUN --mount=type=cache,target=/var/lib/apt,sharing=locked \
         unrar-free \
         unzip \
         && update-alternatives --install /usr/bin/python python /usr/bin/python3 1000 \
-        && useradd -m --uid 2718 comses \
-        && mkdir -p /etc/service/django /etc/service/huey \
-        && touch /etc/service/django/run /etc/service/huey/run \
-        && chmod a+x /etc/service/django/run /etc/service/huey/run \
         && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+
+# An owned base may already provide the persistent runtime identity.
+RUN if id comses >/dev/null 2>&1; then \
+        test "$(id -u comses)" = 2718; \
+    else \
+        useradd -m --uid 2718 comses; \
+    fi
 
 COPY --from=builder ${VIRTUAL_ENV} ${VIRTUAL_ENV}
 # A stable path also works for cron and commands outside the application venv.
@@ -95,12 +105,12 @@ RUN ln -s ${VIRTUAL_ENV}/bin/borg /usr/local/bin/borg && borg --version
 
 WORKDIR /code
 
-COPY ./deploy/cron.daily/* /etc/cron.daily/
-COPY ./deploy/cron.hourly/* /etc/cron.hourly/
-COPY ./deploy/cron.weekly/* /etc/cron.weekly/
-ARG RUN_SCRIPT
-COPY ${RUN_SCRIPT} /etc/service/django/run
-COPY ./deploy/huey.sh /etc/service/huey/run
 COPY . /code
+COPY ./deploy/comses.cron /etc/cron.d/comses
+COPY ./deploy/comses-cron-run /usr/local/bin/comses-cron-run
+COPY ./deploy/comses-scheduler /usr/local/bin/comses-scheduler
+RUN chmod 0644 /etc/cron.d/comses && \
+    chmod 0755 /usr/local/bin/comses-cron-run /usr/local/bin/comses-scheduler && \
+    chmod a+x /code/deploy/*.sh
 
-CMD ["/sbin/my_init"]
+CMD ["/code/deploy/dev.sh"]

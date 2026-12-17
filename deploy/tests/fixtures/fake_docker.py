@@ -78,11 +78,18 @@ if os.environ.get("FAKE_PREFLIGHT_CONFIG"):
     raise SystemExit(0)
 
 if "config" in command:
-    if "--format" in command:
+    if "--services" in command:
+        services = os.environ.get("FAKE_COMPOSE_SERVICES", "nginx server worker scheduler redis db")
+        print("\n".join(services.split()))
+    elif "--format" in command:
         print(json.dumps({
             "name": os.environ["COMPOSE_PROJECT_NAME"],
             "services": {
-                "server": {"build": {"context": "./django"}, "image": "fixture/server:test"},
+                "server": {
+                    "build": {"context": "./django"},
+                    "image": "fixture/server:test",
+                    "environment": {"CLEAN_DATABASE": os.getenv("FAKE_CLEAN_DATABASE", "false")},
+                },
                 "vite": {"build": {"context": "./frontend"}},
                 "db": {"image": "postgres:16"},
             },
@@ -93,6 +100,9 @@ if "config" in command:
         raise SystemExit(23)
 elif command[:2] == ["image", "inspect"]:
     raise SystemExit(command[2] == os.environ.get("FAKE_MISSING_IMAGE"))
+elif command[:2] == ["ps", "--services"]:
+    print(os.getenv("FAKE_ACTIVE_SERVICES", "db redis"))
+    raise SystemExit(int(os.getenv("FAKE_PS_EXIT", "0")))
 elif command[:4] == ["ps", "--status", "running", "--services"]:
     count = increment(os.environ["FAKE_DOCKER_PS_COUNT"])
     if count == 1 and os.environ.get("FAKE_REDIS_RUNNING", "1") == "1":

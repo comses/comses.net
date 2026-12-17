@@ -226,6 +226,13 @@ stop:
 ifneq ($(filter staging prod,$(DEPLOY_ENVIRONMENT)),)
 	$(COMPOSE) stop --timeout 120 nginx
 endif
+	@set -eu; \
+	services=$$($(COMPOSE) config --services); \
+	for service in scheduler worker; do \
+		if printf '%s\n' "$$services" | grep -Fxq "$$service"; then \
+			$(COMPOSE) stop --timeout 180 "$$service"; \
+		fi; \
+	done
 	$(COMPOSE) stop --timeout 180 server
 	@set -eu; \
 	if $(COMPOSE) ps --status running --services | grep -Fxq redis; then \
@@ -291,7 +298,12 @@ verify-compose-storage: docker-compose.yml
 
 .PHONY: verify-container-storage
 verify-container-storage: verify-compose-storage
-	$(COMPOSE) run --rm --no-deps --entrypoint sh server -c 'grep -F " /shared " /proc/mounts && grep -F " /shared/logs " /proc/mounts && test -d /shared/backups && test ! -e /shared/postgres'
+	@set -eu; \
+	services=$$($(COMPOSE) config --services); \
+	for service in $$services; do \
+		case "$$service" in server|worker|scheduler) ;; *) continue ;; esac; \
+		$(COMPOSE) run --rm --no-deps --entrypoint sh $$service -c 'grep -F " /shared " /proc/mounts && grep -F " /shared/logs " /proc/mounts && test -d /shared/backups && test ! -e /shared/postgres'; \
+	done
 	$(COMPOSE) run --rm --no-deps --entrypoint sh db -c 'grep -F " /var/lib/postgresql/data " /proc/mounts'
 ifneq ($(filter staging prod,$(DEPLOY_ENVIRONMENT)),)
 	$(COMPOSE) run --rm --no-deps --entrypoint sh nginx -c 'grep -F " /var/log/nginx " /proc/mounts && grep -F " /srv/media " /proc/mounts'
@@ -303,6 +315,17 @@ $(REPO_BACKUPS_PATH):
 
 .PHONY: restore
 restore: build $(BORG_REPO_PATH) | $(REPO_BACKUPS_PATH)
+	@set -eu; \
+	clean=$$($(COMPOSE) config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["services"]["server"]["environment"].get("CLEAN_DATABASE", ""))'); \
+	if [ "$$clean" = true ]; then \
+		echo "Set CLEAN_DATABASE=false before restoring to preserve the restored database." >&2; exit 1; \
+	fi; \
+	active=$$($(COMPOSE) ps --services --status running --status paused --status restarting); \
+	for service in $$active; do \
+		case "$$service" in server|worker|scheduler) \
+			echo "Stop $$service before restoring the database and shared files." >&2; exit 1 ;; \
+		esac; \
+	done
 	@stamp=$$(date -u +%Y%m%dT%H%M%SZ); \
 	if [ -e $(REPO_BACKUPS_PATH)/repo ]; then \
 		preserved=$(REPO_BACKUPS_PATH)/repo.pre-restore.$$stamp; \
@@ -310,8 +333,9 @@ restore: build $(BORG_REPO_PATH) | $(REPO_BACKUPS_PATH)
 		sudo mv $(REPO_BACKUPS_PATH)/repo $$preserved; \
 	fi
 	sudo tar -Jxf $(BORG_REPO_PATH) -C $(REPO_BACKUPS_PATH)
+	$(COMPOSE) up -d --wait --wait-timeout 120 --quiet-pull db
+	$(COMPOSE) run --rm --no-deps server inv borg.restore
 	$(COMPOSE) up -d --quiet-pull
-	$(COMPOSE) exec server inv borg.restore
 
 .PHONY: clean
 clean:

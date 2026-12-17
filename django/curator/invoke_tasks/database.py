@@ -3,6 +3,8 @@ import logging
 import os
 import pathlib
 import re
+import shlex
+import shutil
 from datetime import datetime
 
 from core.utils import confirm
@@ -48,12 +50,12 @@ def get_database_settings(db_key):
 
 @task(aliases=["sh"])
 def shell(ctx, db_key=_DEFAULT_DATABASE):
-    """Open a pgcli shell to the database"""
-    create_pgpass_file(ctx)
-    ctx.run(
-        "pgcli -h {db_host} -d {db_name} -U {db_user}".format(**get_database_settings(db_key)),
-        pty=True,
-    )
+    """Open an interactive PostgreSQL shell."""
+    create_pgpass_file(ctx, db_key=db_key)
+    client = "pgcli" if shutil.which("pgcli") else "psql"
+    config = get_database_settings(db_key)
+    command = [client, "-h", config["db_host"], "-d", config["db_name"], "-U", config["db_user"]]
+    ctx.run(shlex.join(command), pty=True)
 
 
 @task(aliases=["pgpass"])
