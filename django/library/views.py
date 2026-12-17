@@ -25,6 +25,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.cache import never_cache
 from django.views.generic import FormView, TemplateView
 from django.views.generic.base import RedirectView
+from drf_spectacular.utils import extend_schema
 from ipware import get_client_ip
 from rest_framework import (
     viewsets,
@@ -47,6 +48,7 @@ from rest_framework.response import Response
 
 from core.models import MemberProfile
 from core.permissions import ViewRestrictedObjectPermissions
+from core.renderers import CodeMetaRenderer
 from core.view_helpers import add_user_retrieve_perms, get_search_queryset
 from core.mixins import CommonViewSetMixin, HtmlActionRendererMixin, SpamCatcherViewSetMixin
 from core.views import (
@@ -1188,8 +1190,33 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
         identifier = kwargs["identifier"]
         return redirect("library:codebase-detail", identifier=identifier)
 
+    def get_renderers(self):
+        renderers = super().get_renderers()
+        if getattr(self, "action", None) == "retrieve":
+            renderers.append(CodeMetaRenderer())
+        return renderers
+
+    @extend_schema(
+        responses={
+            (200, "text/html"): {"type": "string"},
+            (200, "application/json"): CodebaseReleaseSerializer,
+            (200, CodeMetaRenderer.media_type): {
+                "type": "object",
+                "description": "The CodeMeta snapshot embedded in the release page.",
+                "properties": {
+                    "@context": {"type": "string"},
+                    "@type": {"type": "string", "enum": ["SoftwareSourceCode"]},
+                    "@id": {"type": "string", "format": "uri"},
+                    "name": {"type": "string"},
+                    "version": {"type": "string"},
+                },
+            },
+        }
+    )
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
+        if request.accepted_renderer.format == CodeMetaRenderer.format:
+            return Response(instance.codemeta_snapshot)
         if request.accepted_renderer.format == "html":
             return Response(release_page_context(instance, request.user))
         serializer = self.get_serializer(instance)
