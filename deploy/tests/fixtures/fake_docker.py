@@ -78,7 +78,10 @@ if os.environ.get("FAKE_PREFLIGHT_CONFIG"):
     raise SystemExit(0)
 
 if "config" in command:
-    if "--format" in command:
+    if "--services" in command:
+        services = os.environ.get("FAKE_COMPOSE_SERVICES", "nginx server worker scheduler redis db")
+        print("\n".join(services.split()))
+    elif "--format" in command:
         print(json.dumps({
             "name": os.environ["COMPOSE_PROJECT_NAME"],
             "services": {

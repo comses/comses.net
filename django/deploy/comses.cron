@@ -4,10 +4,6 @@ VIRTUAL_ENV=/home/comses/virtualenvs/comses.venv
 TZ=Etc/UTC
 MAILTO=
 
-17 * * * * root /usr/local/bin/comses-cron-run /code/deploy/cron.hourly/update_elasticsearch_index
-25 6 * * * root /usr/local/bin/comses-cron-run /code/deploy/cron.daily/backup
-25 6 * * * root /usr/local/bin/comses-cron-run /code/deploy/cron.daily/doi_sync_all_metadata
-25 6 * * * root /usr/local/bin/comses-cron-run /code/deploy/cron.daily/doi_mint_pending_releases
-47 6 * * 0 root /usr/local/bin/comses-cron-run /code/deploy/cron.weekly/vacuum
-47 6 * * 0 root /usr/local/bin/comses-cron-run /code/deploy/cron.weekly/cleanup
-47 6 * * 0 root /usr/local/bin/comses-cron-run /code/deploy/cron.weekly/clamav
+17 * * * * root /usr/local/bin/comses-cron-run run-parts --report /code/deploy/cron.hourly
+25 6 * * * root /usr/local/bin/comses-cron-run run-parts --report /code/deploy/cron.daily
+47 6 * * 0 root /usr/local/bin/comses-cron-run run-parts --report /code/deploy/cron.weekly

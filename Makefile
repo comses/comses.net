@@ -226,8 +226,13 @@ stop:
 ifneq ($(filter staging prod,$(DEPLOY_ENVIRONMENT)),)
 	$(COMPOSE) stop --timeout 120 nginx
 endif
-	$(COMPOSE) stop --timeout 180 scheduler
-	$(COMPOSE) stop --timeout 180 worker
+	@set -eu; \
+	services=$$($(COMPOSE) config --services); \
+	for service in scheduler worker; do \
+		if printf '%s\n' "$$services" | grep -Fxq "$$service"; then \
+			$(COMPOSE) stop --timeout 180 "$$service"; \
+		fi; \
+	done
 	$(COMPOSE) stop --timeout 180 server
 	@set -eu; \
 	if $(COMPOSE) ps --status running --services | grep -Fxq redis; then \

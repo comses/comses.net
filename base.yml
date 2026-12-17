@@ -170,6 +170,7 @@ services:
   worker:
     <<: *app-service
     command: ["/code/deploy/huey.sh"]
+    stop_signal: SIGINT
     depends_on:
       <<: *app-dependencies
       server:

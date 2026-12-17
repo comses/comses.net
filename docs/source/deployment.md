@@ -85,9 +85,10 @@ image:
 
 The scheduler preserves the prior UTC times: Elasticsearch indexing at minute
 17 hourly; backup and DOI jobs at 06:25 daily; and vacuum, session cleanup, and
-ClamAV at 06:47 on Sundays. Cron job output is available with
-`docker compose logs scheduler`; the backup, vacuum, and ClamAV scripts retain
-their dedicated files under `/shared/logs`.
+ClamAV at 06:47 on Sundays. Each group runs sequentially in filename order,
+so the daily backup finishes before the DOI jobs start. Cron job output is
+available with `docker compose logs scheduler`. The backup, vacuum, and ClamAV
+scripts retain their dedicated files under `/shared/logs`.
 
 During rollout, recreate the old `server` container before relying on the new
 `scheduler`: the old image also ran cron inside `server`. Check

@@ -108,6 +108,7 @@ class MakefileContractTests(unittest.TestCase):
         for name in (
             "DOCKER_BUILD_FLAGS",
             "FAKE_RENDER_FAIL",
+            "FAKE_COMPOSE_SERVICES",
             "FAKE_MISSING_IMAGE",
             "FAKE_REDIS_RUNNING",
             "FAKE_REDIS_SAVE_FAIL",
@@ -420,6 +421,7 @@ class MakefileContractTests(unittest.TestCase):
                     if deployment in ("staging", "prod"):
                         expected.append(["stop", "--timeout", "120", "nginx"])
                     expected += [
+                        ["-f", "docker-compose.yml", "config", "--services"],
                         ["stop", "--timeout", "180", "scheduler"],
                         ["stop", "--timeout", "180", "worker"],
                         ["stop", "--timeout", "180", "server"],
@@ -438,6 +440,21 @@ class MakefileContractTests(unittest.TestCase):
                         ["ps", "--all", "--quiet"],
                     ]
                     self.assertEqual(commands, expected)
+
+    def test_stop_uses_legacy_compose_file_without_split_services(self):
+        _, records = self.run_make(
+            "stop", environment={"FAKE_COMPOSE_SERVICES": "nginx server redis db"}
+        )
+        commands = self.assert_compose_prefix(records)
+        self.assertEqual(
+            [command for command in commands if command[0] == "stop"],
+            [
+                ["stop", "--timeout", "120", "nginx"],
+                ["stop", "--timeout", "180", "server"],
+                ["stop", "--timeout", "120"],
+            ],
+        )
+        self.assertTrue(any("SAVE" in command for command in commands))
 
     def test_stop_skips_redis_save_when_redis_is_stopped(self):
         _, records = self.run_make("stop", environment={"FAKE_REDIS_RUNNING": "0"})
@@ -638,8 +655,9 @@ class ComposeRuntimeContractTests(unittest.TestCase):
                 server["environment"]["DB_NAME"],
             )
             targets = {mount["target"] for mount in service["volumes"]}
-            self.assertTrue({"/shared", "/shared/logs", "/etc/environment"} <= targets)
+            self.assertLessEqual({"/shared", "/shared/logs", "/etc/environment"}, targets)
         self.assertEqual(worker["command"], ["/code/deploy/huey.sh"])
+        self.assertEqual(worker["stop_signal"], "SIGINT")
         self.assertEqual(scheduler["command"], ["/usr/local/bin/comses-scheduler"])
 
     def test_all_deployments_share_one_image_with_separate_processes(self):
@@ -725,13 +743,16 @@ class ComposeRuntimeContractTests(unittest.TestCase):
         )
         self.assertEqual(self.render(("dev.yml",))["scheduler"]["environment"]["TZ"], "Etc/UTC")
         self.assertIn("TZ=Etc/UTC", schedule)
-        for cadence in (
-            "17 * * * * root",
-            "25 6 * * * root",
-            "47 6 * * 0 root",
-        ):
-            self.assertIn(cadence, schedule)
-        self.assertNotIn("prune", schedule)
+        jobs = [line for line in schedule.splitlines() if line[:1].isdigit()]
+        runner = "/usr/local/bin/comses-cron-run run-parts --report"
+        self.assertEqual(
+            jobs,
+            [
+                f"17 * * * * root {runner} /code/deploy/cron.hourly",
+                f"25 6 * * * root {runner} /code/deploy/cron.daily",
+                f"47 6 * * 0 root {runner} /code/deploy/cron.weekly",
+            ],
+        )
 
 
 if __name__ == "__main__":
