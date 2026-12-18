@@ -3,6 +3,11 @@ import { joinPaths, useAxios, type RequestOptions } from "@/composables/api";
 import type { AxiosResponse } from "axios";
 import type { GitHubAppInstallationStatus, RelatedCodebase } from "@/types";
 
+export interface CodebaseSubmissionResult {
+  identifier: string;
+  draftVersionNumber: string | null;
+}
+
 interface CodebaseQueryParams {
   query?: string;
   publishedAfter?: string;

@@ -230,9 +230,13 @@ class GitRepoApiTestCase(TestCase):
         api = CodebaseGitRepositoryApi(self.codebase)
         api.build()
         self.release_2 = self.codebase.create_release()
-        update_release_from_sample(self.release_2, self.release_2_dir, version_number="2.0.0")
+        update_release_from_sample(self.release_2, self.release_2_dir, version_number="paper/revision-2")
         self.release_2.publish()
-        api.append_releases()
+        repo = api.append_releases()
+        self.release_2.refresh_from_db()
+        state = self.release_2.git_ref_sync_state
+        self.assertEqual(repo.tags[state.tag_name].commit.hexsha, state.built_commit_sha)
+        self.assertEqual(repo.heads[state.branch_name].commit.hexsha, state.built_commit_sha)
 
         built_releases_count = GitRefSyncState.objects.filter(
             release__codebase=self.codebase, built_commit_sha__isnull=False

@@ -89,8 +89,10 @@ describe("Visit codebases page", () => {
       });
       getDataCy("save-and-continue").click();
       cy.contains("button", "Publish").click();
-      getDataCy("publish").click();
-      cy.wait(2000);
+      cy.get("#publish-form #form-field-versionNumber").clear().type("paper-revision-2");
+      cy.get("#publish-modal").find('[data-cy="publish"]').click();
+      cy.location("pathname").should("match", /\/releases\/paper-revision-2\/$/);
+      cy.get("h1").should("contain.text", "paper-revision-2");
     });
   });
 

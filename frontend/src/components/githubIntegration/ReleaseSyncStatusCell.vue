@@ -56,10 +56,12 @@
     >
       <template #body>
         <p class="text-muted mb-3">
-          This release does not conform to semantic versioning. Please specify a version number.
+          GitHub did not provide a tag for this release. Please enter a version label.
         </p>
         <div class="mb-3">
-          <label for="custom-version" class="form-label">Version Number</label>
+          <label :for="`custom-version-${entry.githubRelease.id}`" class="form-label"
+            >Version label</label
+          >
           <input
             :id="`custom-version-${entry.githubRelease.id}`"
             type="text"
@@ -164,11 +166,11 @@ function handleImportClick() {
   if (!release) return;
   const local = props.entry.localRelease;
 
-  if (!release.hasSemanticVersioning && local?.versionNumber) {
+  if (!release.tagName && local?.versionNumber) {
     emit("run-import", props.entry, local.versionNumber);
     return;
   }
-  if (!release.hasSemanticVersioning) {
+  if (!release.tagName) {
     customVersion.value = "";
     showVersionModal();
     return;

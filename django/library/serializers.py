@@ -1,3 +1,5 @@
+import hashlib
+import json
 import logging
 from collections import defaultdict
 from urllib.parse import parse_qs, urlparse
@@ -47,7 +49,10 @@ from .models import (
     PeerReviewerFeedback,
     PeerReviewInvitation,
     ReviewStatus,
+    SemanticVersion,
 )
+
+from .versions import VERSION_LABEL_MAX_LENGTH, order_releases, validate_version_label
 
 logger = logging.getLogger(__name__)
 
@@ -417,9 +422,8 @@ class CodebaseSerializer(serializers.ModelSerializer, FeaturedImageMixin):
     def get_releases(self, obj):
         request = self.context.get("request")
         user = request.user if request else User.get_anonymous()
-        queryset = CodebaseRelease.objects.filter(codebase_id=obj.id).accessible(user).order_by("-version_number")
-        # queryset = obj.releases.order_by('-version_number')
-        return RelatedCodebaseReleaseSerializer(queryset, read_only=True, many=True, context=self.context).data
+        releases = order_releases(obj.releases.accessible(user), reverse=True)
+        return RelatedCodebaseReleaseSerializer(releases, read_only=True, many=True, context=self.context).data
 
     def create(self, validated_data):
         serialized_tags = TagSerializer(many=True, data=validated_data.pop("tags"))
@@ -461,6 +465,39 @@ class CodebaseSerializer(serializers.ModelSerializer, FeaturedImageMixin):
             "replication_text",
             "peer_reviewed",
         )
+
+
+class CodebaseCreateSerializer(CodebaseSerializer):
+    submission_id = serializers.UUIDField(
+        required=False, write_only=True, help_text="Reuse this UUID when retrying the same submission."
+    )
+    draft_version_number = serializers.SerializerMethodField()
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        initial_version = request.query_params.get("initial_version", "") if request else ""
+        if initial_version:
+            try:
+                validate_version_label(initial_version)
+            except ValidationError as exc:
+                raise ValidationError({"initial_version": exc.detail}) from exc
+        attrs["initial_version"] = initial_version or str(SemanticVersion.DEFAULT)
+        return attrs
+
+    def get_draft_version_number(self, obj) -> str | None:
+        draft = obj.submission_draft
+        return draft.version_number if draft and draft.is_draft else None
+
+    def fingerprint(self, initial_version):
+        # Validated blank fields use the same values as their omitted defaults.
+        # Tags are stored as an unordered set of names.
+        payload = {key: value for key, value in self.validated_data.items() if key != "tags" and value != ""}
+        payload["tags"] = sorted({tag["name"] for tag in self.validated_data["tags"]})
+        payload["initial_version"] = initial_version
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+    class Meta(CodebaseSerializer.Meta):
+        fields = CodebaseSerializer.Meta.fields + ("submission_id", "draft_version_number")
 
 
 class RelatedCodebaseSerializer(serializers.ModelSerializer, FeaturedImageMixin):
@@ -625,7 +662,9 @@ class DownloadRequestSerializer(serializers.ModelSerializer):
 
 
 class CodebaseReleasePublishSerializer(serializers.Serializer):
-    version_number = serializers.CharField(max_length=32, trim_whitespace=False)
+    version_number = serializers.CharField(
+        max_length=VERSION_LABEL_MAX_LENGTH, trim_whitespace=False, validators=[validate_version_label]
+    )
 
 
 class CodebaseReleaseSerializer(serializers.ModelSerializer):

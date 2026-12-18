@@ -33,7 +33,7 @@ An import MUST validate and normalize external values before updating the author
 
 `Codebase.identifier` is the stable local identifier for the concept-level record. A release is locally addressed by its parent codebase and version; `CodebaseRelease.identifier`, when populated for a legacy or imported record, is an additional unique identifier. No identifier may be reused for another record.
 
-`CodebaseRelease.version_number` MUST be a valid semantic version and MUST be unique within its codebase. It MUST NOT change after publication.
+`CodebaseRelease.version_number` is the author-selected release label. It MUST be unique within its codebase, contain 1 to 128 printable characters without surrounding whitespace, and remain fixed after publication. CoMSES suggests semantic versioning. GitHub imports use the exact tag as the label. Existing release URLs and DOIs continue to identify the same releases. Lists whose labels are all three-part numbers retain numeric ordering. Lists with other labels use first publication time, or creation time for unpublished releases.
 
 A DOI is optional until it is assigned. `Codebase.doi` identifies the concept across versions; `CodebaseRelease.doi` identifies exactly one release. DOI assignment MUST be idempotent and MUST NOT overwrite or reassign an existing DOI. Once a DOI has been exposed publicly, the DOI and its target record MUST remain stable.
 
@@ -69,7 +69,7 @@ The registry below describes the persisted metadata contract. Fields used only f
 |----------------------|-----------------------------|-----------------------------|------------------------------------------------------------------------------------------------------------------------------------------------|
 | `codebase`           | exactly one                 | stable                      | Parent concept record; protected from deletion while releases exist.                                                                           |
 | `identifier`         | zero or one                 | stable when present         | Additional unique identifier retained for legacy or imported records; normal release routing uses the parent codebase and version.             |
-| `version_number`     | exactly one                 | immutable after publication | Semantic version unique within the parent codebase.                                                                                            |
+| `version_number`     | exactly one                 | immutable after publication | Release label unique within the parent codebase.                                                                                            |
 | `doi`                | zero or one                 | immutable once assigned     | DOI identifying only this release.                                                                                                             |
 | `release_notes`      | zero or one                 | editable                    | Markdown source describing version-specific changes or run conditions; maximum 2,048 characters.                                               |
 | `summary`            | zero or one                 | editable                    | Version-specific short description; maximum 1,000 characters.                                                                                  |
@@ -118,7 +118,7 @@ Creating a new ordinary draft from the latest release copies reusable metadata a
 |---------------------------------------------------------------------------------|--------------------|-------------------------------------------------------------------------------------------------|
 | `doi`                                                                           | reset to null      | DOI assignment is version-specific.                                                             |
 | `release_notes`                                                                 | reset to blank     | Release notes describe changes in the new version.                                              |
-| `version_number`                                                                | replace            | Every release requires its own semantic version.                                                |
+| `version_number`                                                                | replace            | Every release requires its own version label.                                                |
 | publication timestamps and status                                               | reset              | A draft has not yet been published.                                                             |
 | `input_data_url`                                                                | carry forward      | The URL identifies a permanent metadata landing page, not a version-specific uploaded artifact. |
 | `output_data_url`                                                               | carry forward      | The URL identifies a permanent metadata landing page, not a version-specific uploaded artifact. |
@@ -170,7 +170,7 @@ CodeMeta is the canonical external interchange representation generated from the
 | operating system                | `operatingSystem`                | Emit the stored choice value.                                                                                               |
 | release notes                   | `releaseNotes`                   | Serialize raw Markdown.                                                                                                     |
 | license                         | `license`                        | Emit a `CreativeWork` containing its name and URL when available.                                                           |
-| version number                  | `version`                        | Emit the release semantic version.                                                                                          |
+| version number                  | `version`                        | Emit the exact release label.                                                                                          |
 | input and output data URLs      | `supportingData`                 | Emit labeled `DataFeed` objects as specified above.                                                                         |
 | publication timestamps          | `datePublished`, `copyrightYear` | Derive from the release publication event.                                                                                  |
 ```

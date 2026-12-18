@@ -114,7 +114,7 @@ def push_all_releases_to_github(codebase_id: int, remote_id: int):
             main_state.log_failure(str(e))
             logger.exception("Failed to push main: %s", e)
 
-    # iterate releases in ascending semver order
+    # Iterate releases in release order.
     releases = codebase.mirrorable_releases()
     for release in releases:
         state = release.get_or_create_git_ref_sync_state()
@@ -122,14 +122,15 @@ def push_all_releases_to_github(codebase_id: int, remote_id: int):
         if state.status != GitRefSyncState.Status.RUNNING:
             continue
         try:
+            tag_name = state.tag_name or git_fs_api.get_release_tag_name(release)
             commit_sha, summary = gh_api.push_release(
                 local_repo,
                 release,
                 branch_name=state.branch_name,
-                tag_name=state.tag_name,
+                tag_name=tag_name,
             )
             # create a release for this tag on GitHub if needed
-            gh_api.create_release_for_tag(local_repo, release.version_number)
+            gh_api.create_release_for_tag(local_repo, tag_name)
             state.record_push_success(commit_sha, summary)
         except Exception as e:
             state.log_failure(str(e))

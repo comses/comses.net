@@ -12,7 +12,6 @@ import shutil
 import tarfile
 import zipfile
 import filecmp
-from packaging.version import Version
 from enum import Enum
 from functools import total_ordering
 from pathlib import Path
@@ -29,6 +28,8 @@ from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from core import fs
+
+from .versions import order_releases, releases_after
 
 logger = logging.getLogger(__name__)
 
@@ -468,7 +469,7 @@ class BaseCodebaseReleaseFsApi(ABC):
             "library:codebaserelease-sip-files-list",
             kwargs={
                 "identifier": str(self.identifier),
-                "version_number": self.version_number,
+                "version_number": self.release.version_url_segment,
                 "category": category.name,
             },
         )
@@ -478,7 +479,7 @@ class BaseCodebaseReleaseFsApi(ABC):
             "library:codebaserelease-original-files-list",
             kwargs={
                 "identifier": str(self.identifier),
-                "version_number": self.version_number,
+                "version_number": self.release.version_url_segment,
                 "category": category.name,
             },
         )
@@ -488,7 +489,7 @@ class BaseCodebaseReleaseFsApi(ABC):
             "library:codebaserelease-original-files-detail",
             kwargs={
                 "identifier": str(self.identifier),
-                "version_number": self.version_number,
+                "version_number": self.release.version_url_segment,
                 "category": category.name,
                 "relpath": str(relpath),
             },
@@ -1261,8 +1262,24 @@ class CodebaseGitRepositoryApi:
         )
         return Actor(profile.name, author_email)
 
-    def get_release_branch_name(self, release):
-        return f"{self.RELEASE_BRANCH_PREFIX}{release.version_number}"
+    @classmethod
+    def get_release_tag_name(cls, release):
+        label = release.version_number
+        if (
+            len(label) <= 128 - len(cls.RELEASE_BRANCH_PREFIX)
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", label)
+            and ".." not in label
+            and not label.endswith((".", ".lock"))
+            and not re.fullmatch(r"[0-9a-fA-F]{40}", label)
+        ):
+            return label
+        # Keep Git ref names distinct even when a label contains a slash or
+        # would conflict with a Git ref path. Citation metadata keeps the label.
+        return "@" + hashlib.sha256(label.encode()).hexdigest()
+
+    @classmethod
+    def get_release_branch_name(cls, release):
+        return f"{cls.RELEASE_BRANCH_PREFIX}{cls.get_release_tag_name(release)}"
 
     @classmethod
     def check_file_sizes(cls, codebase):
@@ -1396,7 +1413,7 @@ class CodebaseGitRepositoryApi:
             author=self.author,
             author_date=release.last_published_on,
         )
-        tag_name = release.version_number
+        tag_name = self.get_release_tag_name(release)
         self.repo.create_tag(tag_name)
         return commit, tag_name
 
@@ -1497,17 +1514,15 @@ class CodebaseGitRepositoryApi:
         # make sure the releases are higher than the latest mirrored release
         latest_built_state = self.codebase.latest_release_git_ref_sync_state()
         if latest_built_state is not None:
-            if not all(
-                Version(release.version_number) > Version(latest_built_state.release.version_number)
-                for release in releases
-            ):
-                raise ValueError("Releases must be higher than the latest mirrored release to append")
-        # make sure the releases are ordered by version number
-        releases = sorted(releases, key=lambda r: Version(r.version_number))
+            ordered = releases_after(releases, latest_built_state.release)
+            if len(ordered) != len(releases):
+                raise ValueError("Releases must follow the latest mirrored release to append")
+        else:
+            ordered = order_releases(releases)
         # append releases to the git repo by adding files, committing, and creating a branch
-        with self._verified_release_payloads(releases) as payloads:
+        with self._verified_release_payloads(ordered) as payloads:
             self.initialize(should_exist=True)
-            for release in releases:
+            for release in ordered:
                 self.build_release_refs(release, payloads[release.pk])
         self.checkout_main(update_main_git_ref_sync_state=True)
         return Repo(self.repo_dir)
