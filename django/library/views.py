@@ -98,7 +98,7 @@ from .models import (
     GitHubIntegrationConfiguration,
 )
 from wagtail.models import Site
-from .models import GitRefSyncState, ImportedReleaseSyncState
+from .models import GitRefSyncState, ImportedReleaseSyncState, publication_transaction
 from .permissions import (
     CodebaseReleaseUnpublishedFilePermissions,
     GitHubIntegrationPermission,
@@ -115,6 +115,7 @@ from .serializers import (
     ProgrammingLanguageSerializer,
     ReleaseContributorSerializer,
     CodebaseReleaseEditSerializer,
+    CodebaseReleasePublishSerializer,
     CodebaseImageSerializer,
     PeerReviewInvitationSerializer,
     PeerReviewInvitationRequestSerializer,
@@ -563,11 +564,18 @@ class CodebaseViewSet(SpamCatcherViewSetMixin, HtmlActionRendererMixin, CommonVi
         data = get_github_installation_status(request.user)
         return Response(data=data, status=status.HTTP_200_OK)
 
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
     def get_queryset(self):
         if self.action == "list":
             return self.queryset.public()
         # On detail pages we want to see unpublished releases and spam
-        return self.queryset.accessible(user=self.request.user)
+        queryset = self.queryset.accessible(user=self.request.user)
+        if self.action in ("update", "partial_update"):
+            queryset = queryset.select_for_update(of=("self",))
+        return queryset
 
     def perform_create(self, serializer):
         super().perform_create(serializer)
@@ -1223,10 +1231,22 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
         data = add_user_retrieve_perms(instance, serializer.data, request.user)
         return Response(data)
 
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        return super().update(request, *args, **kwargs)
+
+    def get_object(self):
+        if self.action in ("update", "partial_update", "contributors", "publish"):
+            # Parent updates also rebuild release metadata. Always lock parent before release.
+            get_object_or_404(Codebase.objects.select_for_update(), identifier=self.kwargs["identifier"])
+        return super().get_object()
+
     def get_queryset(self):
         resolved = resolve(self.request.path)
         identifier = resolved.kwargs["identifier"]
         queryset = self.queryset.filter(codebase__identifier=identifier)
+        if self.action in ("update", "partial_update", "contributors", "publish"):
+            queryset = queryset.select_for_update(of=("self",))
         if self.action == "list":
             return queryset.public()
         else:
@@ -1265,13 +1285,14 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
             status=status.HTTP_200_OK,
         )
 
+    @extend_schema(request=CodebaseReleasePublishSerializer)
     @action(detail=True, methods=["post"])
-    @transaction.atomic
     def publish(self, request, **kwargs):
-        version_number = request.data["version_number"]
-        codebase_release = self.get_object()
-        codebase_release.set_version_number(version_number)
-        codebase_release.publish()
+        serializer = CodebaseReleasePublishSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        with publication_transaction() as publish:
+            codebase_release = self.get_object()
+            publish(codebase_release, version_number=serializer.validated_data["version_number"])
         return Response(data=codebase_release.version_number, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["post"])
@@ -1461,6 +1482,8 @@ class BaseCodebaseReleaseFilesViewSet(viewsets.GenericViewSet):
         resolved = resolve(self.request.path)
         identifier = resolved.kwargs["identifier"]
         queryset = self.queryset.filter(codebase__identifier=identifier)
+        if self.request.method not in permissions.SAFE_METHODS:
+            queryset = queryset.select_for_update(of=("self",))
         return queryset.accessible(user=self.request.user)
 
     def get_list_url(self, api):
@@ -1514,6 +1537,7 @@ class CodebaseReleaseFilesSipViewSet(BaseCodebaseReleaseFilesViewSet):
         return api.get_sip_list_url
 
     @action(detail=False, methods=["post"])
+    @transaction.atomic
     def update_category(self, request, **kwargs):
         """update a file's category, currently only for imported releases
 
@@ -1549,6 +1573,7 @@ class CodebaseReleaseFilesOriginalsViewSet(BaseCodebaseReleaseFilesViewSet):
     def get_list_url(self, api):
         return api.get_originals_list_url
 
+    @transaction.atomic
     def create(self, request, *args, **kwargs):
         codebase_release = self.get_object()
         fs_api = codebase_release.get_fs_api()
@@ -1561,6 +1586,7 @@ class CodebaseReleaseFilesOriginalsViewSet(BaseCodebaseReleaseFilesViewSet):
         status_code = status.HTTP_400_BAD_REQUEST if level > MessageLevels.info else status.HTTP_202_ACCEPTED
         return Response(status=status_code, data=logs)
 
+    @transaction.atomic
     def destroy(self, request, *args, **kwargs):
         relpath = kwargs["relpath"]
         codebase_release = self.get_object()
@@ -1572,6 +1598,7 @@ class CodebaseReleaseFilesOriginalsViewSet(BaseCodebaseReleaseFilesViewSet):
         return Response(status=status_code, data=logs)
 
     @action(detail=False, methods=["DELETE"])
+    @transaction.atomic
     def clear_category(self, request, **kwargs):
         codebase_release = self.get_object()
         fs_api = codebase_release.get_fs_api()

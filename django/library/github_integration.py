@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import logging
 import re
 import uuid
@@ -28,7 +29,7 @@ from .models import (
 )
 from taggit.models import Tag
 from .serializers import ImportedReleaseSyncStateSerializer
-from .fs import CodebaseGitRepositoryApi
+from .fs import CodebaseGitRepositoryApi, ImportedCodebaseReleaseFsApi
 
 logger = logging.getLogger(__name__)
 
@@ -541,17 +542,10 @@ class GitHubReleaseImporter:
                 imported_release_sync_state__github_release_id=self.github_release_id,
             ).first()
             if existing_release:
-                if existing_release.status in [
-                    CodebaseRelease.Status.UNPUBLISHED,
-                    CodebaseRelease.Status.UNDER_REVIEW,
-                    CodebaseRelease.Status.DRAFT,
-                ]:
-                    # reimport if editable
-                    self._reimporting = True
-                    return self.reimport_release(existing_release)
-                else:
-                    # error if not editable
-                    raise ValueError("Published releases cannot be reimported")
+                if not existing_release.can_edit_originals:
+                    return self.log_failure("Release files are no longer editable")
+                self._reimporting = True
+                return self.reimport_release(existing_release)
             else:
                 # otherwise import as a brand new release
                 return self.import_new_release(custom_version=custom_version)
@@ -599,8 +593,7 @@ class GitHubReleaseImporter:
         # the same download url indicates nothing actually changed, skip import
         if self.sync_state.download_url == gh_release_raw.get("zipball_url"):
             return self.log_success("Attempted reimport, no changes detected")
-        self.sync_state = ImportedReleaseSyncState.for_github_release(self.remote, gh_release_raw)
-        return self._import_package_and_metadata(release)
+        return self._import_package_and_metadata(release, gh_release_raw)
 
     def _resolve_tags(self, tag_names: list[str]) -> list:
         """
@@ -629,16 +622,39 @@ class GitHubReleaseImporter:
             programming_language, _created = ProgrammingLanguage.objects.get_or_create_by_name(normalized_name)
             ReleaseLanguage.objects.get_or_create(release=release, programming_language=programming_language)
 
-    def _import_package_and_metadata(self, release) -> bool:
-        # import the release package
-        fs_api = release.get_fs_api()
-        codemeta, cff = fs_api.import_release_package(self.installation_token)
+    def _import_package_and_metadata(self, release, gh_release_raw=None) -> bool:
+        raw = self.sync_state.extra_data if gh_release_raw is None else gh_release_raw
+        url = self.sync_state.download_url if gh_release_raw is None else raw["zipball_url"]
+        # Construct without initialize(), which would create a live submission bag.
+        staging_api = ImportedCodebaseReleaseFsApi(release)
+        with staging_api.stage_release_package(url, self.installation_token) as (staging, paths, (codemeta, cff)):
+            repo = GitHubApi.get_repo_raw_for_remote(self.remote)
+            fields = ReleaseMetadataConverter(codemeta, cff, repo, raw or {}).convert()
+            with ExitStack() as rollback:
+                with transaction.atomic(durable=True):
+                    Codebase.objects.select_for_update().get(pk=self.codebase.pk)
+                    release = CodebaseRelease.objects.select_for_update().get(
+                        pk=release.pk, codebase_id=self.codebase.pk, imported_release_sync_state_id=self.sync_state.pk
+                    )
+                    if not release.can_edit_originals:
+                        return self.log_failure("Release files are no longer editable")
+                    # Once committed, a later queue callback must not undo the file swap.
+                    transaction.on_commit(rollback.pop_all)
+                    if gh_release_raw is not None:
+                        self.sync_state = ImportedReleaseSyncState.for_github_release(self.remote, raw)
+                    api = release.get_fs_api()
+                    api.manifest.build(paths)
+                    self._apply_metadata(release, fields)
+                    self.log_success()
+                    try:
+                        api.install_staged_package(staging, rollback)
+                    except Exception:
+                        rollback.close()
+                        raise
+                rollback.pop_all()
+        return True
 
-        # extract metadata from the release package and save it to the release
-        gh_repo_raw = GitHubApi.get_repo_raw_for_remote(self.remote)
-        release_fields = ReleaseMetadataConverter(
-            codemeta, cff, gh_repo_raw, self.sync_state.extra_data or {}
-        ).convert()
+    def _apply_metadata(self, release, release_fields):
         license_spdx_id = release_fields.pop("license_spdx_id", None)
         platforms = release_fields.pop("platforms", [])
         programming_languages = release_fields.pop("programming_languages", [])
@@ -653,16 +669,18 @@ class GitHubReleaseImporter:
             self._create_release_languages(release, programming_languages)
         release.save()
 
-        return self.log_success()
-
     def extract_semver(self, value) -> str | None:
         return extract_semver(value)
 
+    @transaction.atomic
     def log_failure(self, message: str):
+        self.sync_state = ImportedReleaseSyncState.objects.select_for_update().get(pk=self.sync_state.pk)
         self.sync_state.log_failure(message)
         return False
 
+    @transaction.atomic
     def log_success(self, message: str | None = None):
+        self.sync_state = ImportedReleaseSyncState.objects.select_for_update().get(pk=self.sync_state.pk)
         display = self.sync_state.display_name or self.sync_state.tag_name
         if not message:
             message = f"Successfully {'re-' if self._reimporting else ''}imported release {display}"

@@ -23,10 +23,10 @@ General approach:
 
 This platform manages scientific software artifacts and publication metadata. The following are non-negotiable:
 
-- Published model releases are immutable archival objects
-- Never modify published artifacts in place; create a new version
+- Freeze submitted files while a release is published. File changes require a new version unless an operator unpublishes the release in the Django shell. Republishing freezes the current submitted files.
+- Authorized descriptive metadata corrections may refresh generated files in the published package. Preserve the submitted file set and each file’s bytes.
 - DOI assignment is version-specific and must not be changed retroactively
-- Citation metadata must remain accurate and stable for each published version
+- Citation metadata must remain accurate and identify the same published version after corrections
 - Metadata is consumed by external systems; preserve schema integrity and avoid lossy transforms
 - Review and publication transitions must be explicit, auditable, and safe to retry without side effects (idempotent)
 - File storage and database state must remain consistent; avoid partial updates

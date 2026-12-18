@@ -185,37 +185,34 @@ class ZipExtractionSecurityTests(SimpleTestCase):
     def test_invalid_archive_preserves_existing_sip(self):
         existing = self.destination / "existing.txt"
         existing.write_bytes(b"existing")
-        api = Mock()
-        storage = api.get_sip_storage.return_value
-        storage.location = str(self.destination)
         self.write_archive(["project/safe", "../sentinel.txt"])
         with self.assertRaises(ValueError):
-            ImportedCodebaseReleaseFsApi.extract_to_sip(api, self.archive)
-        storage.clear.assert_not_called()
+            with self.stage_archive():
+                self.fail("invalid archive reached the installation step")
         self.assertEqual(existing.read_bytes(), b"existing")
 
     def test_corrupt_member_preserves_existing_sip(self):
         self.write_archive(["project/file"])
         data = self.archive.read_bytes().replace(b"contents", b"corrupt!")
         self.archive.write_bytes(data)
-        api = Mock()
-        api.get_sip_storage.return_value.location = str(self.destination)
         with self.assertRaises(zipfile.BadZipFile):
-            ImportedCodebaseReleaseFsApi.extract_to_sip(api, self.archive)
-        api.get_sip_storage.return_value.clear.assert_not_called()
+            with self.stage_archive():
+                self.fail("corrupt archive reached the installation step")
 
-    def test_valid_archive_replaces_sip_after_extraction(self):
+    def stage_archive(self):
+        api = Mock(rootdir=self.root)
+        api.download_archive.return_value = self.archive
+        return ImportedCodebaseReleaseFsApi.stage_release_package(api, "url", "token")
+
+    def test_valid_archive_is_extracted_privately(self):
         existing = self.destination / "existing.txt"
         existing.write_bytes(b"existing")
         self.write_archive(["project/README"])
-        api = Mock()
-        storage = api.get_sip_storage.return_value
-        storage.location = str(self.destination)
-        storage.clear.side_effect = existing.unlink
-        ImportedCodebaseReleaseFsApi.extract_to_sip(api, self.archive)
-        storage.clear.assert_called_once_with()
-        self.assertFalse(existing.exists())
-        self.assertEqual((self.destination / "README").read_bytes(), b"contents")
+        with self.stage_archive() as (staging, paths, _metadata):
+            self.assertEqual(paths, [Path("README")])
+            self.assertEqual((staging / "data/README").read_bytes(), b"contents")
+        self.assertEqual(existing.read_bytes(), b"existing")
+        self.assertFalse(staging.exists())
 
 
 class RarExtractionSecurityTests(SimpleTestCase):

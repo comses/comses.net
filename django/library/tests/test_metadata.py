@@ -1,4 +1,5 @@
 import logging
+from zipfile import ZipFile
 
 from codemeticulous.cff.models import LicenseEnum
 from django.test import TestCase
@@ -95,27 +96,9 @@ class CodebaseMetadataTestCase(BaseModelTestCase):
         self.assertNotEqual(old_datacite_metadata, new_datacite_metadata)
 
     def test_release_metadata_files_in_package(self):
-        # LICENSE, CITATION.cff, codemeta.json
         fs_api = self.release1.get_fs_api()
-        sip_contents = fs_api.list_sip_contents()
-        files_found = []
-
-        def recurse_contents(contents):
-            for item in contents:
-                if item["label"].lower() in [
-                    "license",
-                    "citation.cff",
-                    "codemeta.json",
-                ]:
-                    files_found.append(item["label"])
-                if "contents" in item:
-                    recurse_contents(item["contents"])
-
-        recurse_contents(sip_contents["contents"])
-        self.assertEqual(
-            set(label.lower() for label in files_found),
-            {"license", "citation.cff", "codemeta.json"},
-        )
+        with ZipFile(fs_api.archivepath) as archive:
+            self.assertTrue({"LICENSE", "CITATION.cff", "codemeta.json"}.issubset(archive.namelist()))
 
 
 class ReleaseMetadataConverterTestCase(TestCase):

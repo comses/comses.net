@@ -892,9 +892,11 @@ class CodebaseReleasePublishTestCase(TestCase):
 
         # FIXME: add metadata to codebase release and verify that publish doesn't raise a ValidationError
         self.codebase_release.os = "Windows"
+        self.codebase_release.save()
         self.assertRaises(ValidationError, lambda: self.codebase_release.publish())
 
         self.codebase_release.license = License.objects.create(name="0BSD", url="https://spdx.org/licenses/0BSD.html")
+        self.codebase_release.save()
         self.assertRaises(ValidationError, lambda: self.codebase_release.publish())
 
         java, _created = ProgrammingLanguage.objects.get_or_create(name="Java")
@@ -1001,6 +1003,7 @@ class ReleaseDownloadRestrictionTestCase(TestCase):
         self.codebase = CodebaseFactory(self.submitter).create(title="Watershed Simulation", identifier="streamflow")
         self.release = ReleaseSetup.setUpPublishableDraftRelease(self.codebase)
         self.release.doi = f"{settings.DATACITE_PREFIX}/example"
+        self.release.save()
         self.release.publish()
 
     def test_admin_can_find_available_published_release_by_reference(self):
