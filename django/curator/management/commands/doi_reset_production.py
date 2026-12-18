@@ -75,6 +75,7 @@ def cleanup_existing_dois(interactive=True, dry_run=True):
                 log, ok = api.mint_public_doi(codebase)
                 if not ok:
                     invalid_releases.append((codebase, log))
+                    continue
             log, ok = api.mint_public_doi(release)
             if not ok:
                 invalid_releases.append((release, log))

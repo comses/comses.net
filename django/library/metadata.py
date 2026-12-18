@@ -11,10 +11,19 @@ from codemeticulous.datacite.models import DataCite
 from codemeticulous import convert
 
 from django.conf import settings
+from django.utils.translation import gettext_lazy as _
+from pydantic.v1 import ValidationError as SchemaValidationError
+from rest_framework.exceptions import ValidationError
+
+from core.request_logging import request_context
 
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+class CodeMetaValidationError(ValidationError):
+    """The canonical metadata snapshot could not be generated."""
 
 
 class CodeMetaConverter:
@@ -37,6 +46,42 @@ class CodeMetaConverter:
 
     INPUT_DATA_URL_NAME = "Input data url"
     OUTPUT_DATA_URL_NAME = "Output data url"
+
+    @classmethod
+    def validated_snapshot(cls, item):
+        try:
+            return item.codemeta.dict(serialize=True)
+        except Exception as exc:
+            logger.exception("Could not generate CodeMeta for %s %s", type(item).__name__, item.pk)
+            errors = cls._snapshot_errors(item, exc)
+            request_id, _source = request_context.get()
+            if request_id:
+                errors.setdefault("non_field_errors", []).append(_("Request ID: %(id)s") % {"id": request_id})
+            raise CodeMetaValidationError(errors) from exc
+
+    @staticmethod
+    def _snapshot_errors(item, exc):
+        fields = set()
+        if isinstance(exc, SchemaValidationError):
+            fields = {error["loc"][0] for error in exc.errors() if error["loc"]}
+
+        errors = {}
+        messages = []
+        if item.doi and fields & {"url", "identifier", "@id", "id_"}:
+            messages.append(_("The stored DOI cannot be used for this citation. Contact CoMSES support."))
+        if "supportingData" in fields:
+            messages.append(_("Check the input and output data URLs in the release metadata."))
+        if fields & {"author", "contributor"}:
+            messages.append(_("Check the names and affiliations in the contributor list."))
+        if "releaseNotes" in fields:
+            errors["release_notes"] = [_("Check the release notes for text that cannot be represented in CodeMeta.")]
+        if fields & {"name", "description", "codeRepository"}:
+            messages.append(_("Check the title, description, and repository URL in the codebase details."))
+        if not errors and not messages:
+            messages.append(_("Could not generate valid citation metadata. Contact CoMSES support if the error persists."))
+        if messages:
+            errors["non_field_errors"] = messages
+        return errors
 
     @classmethod
     def convert_affiliation(cls, affiliation: dict) -> Organization:
@@ -180,7 +225,9 @@ class CodeMetaConverter:
         return lang
 
     @classmethod
-    def _convert_release(cls, release) -> CodeMeta:
+    def convert_release(cls, release) -> CodeMeta:
+        if not release.live:
+            return cls._convert_codebase_minimal(release.codebase)
         codebase = release.codebase
         return CodeMeta(
             **cls._common_codebase_fields(codebase),
@@ -226,20 +273,9 @@ class CodeMetaConverter:
         )
 
     @classmethod
-    def convert_release(cls, release) -> CodeMeta:
-        if not release.live:
-            logger.info("unpublished release %s, return minimal codemeta", release)
-            return cls._convert_codebase_minimal(release.codebase)
-        try:
-            return cls._convert_release(release)
-        except Exception as e:
-            # in case something goes horribly wrong, log the error and return a valid but
-            # minimal codemeta object
-            logger.exception(f"Error when generating codemeta for release {release}: {e}")
-            return cls._convert_codebase_minimal(release.codebase)
-
-    @classmethod
     def convert_codebase(cls, codebase) -> CodeMeta:
+        if codebase.live or codebase.doi:
+            return cls._convert_codebase(codebase)
         try:
             return cls._convert_codebase(codebase)
         except Exception as e:

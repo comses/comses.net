@@ -429,6 +429,46 @@ class CodebaseReleaseTest(BaseModelTestCase):
         self.codebase = codebase_factory.create()
         self.codebase_release = self.codebase.create_release(initialize=False)
 
+    def test_unpublish_updates_latest_version_to_remaining_public_release(self):
+        now = timezone.now()
+        self.codebase.live = True
+        self.codebase.save()
+        releases = []
+        for version, published_on in (
+            ("2.0.0", now - timedelta(days=2)),
+            ("1.5.0", now - timedelta(days=1)),
+            ("3.0.0", now),
+        ):
+            releases.append(
+                self.codebase.create_release(
+                    initialize=False,
+                    status=CodebaseRelease.Status.PUBLISHED,
+                    version_number=version,
+                    first_published_at=published_on,
+                    last_published_on=published_on,
+                )
+            )
+        self.codebase.create_release(initialize=False, version_number="4.0.0")
+        oldest, previous, latest = releases
+
+        latest.unpublish()
+        self.codebase.refresh_from_db()
+        self.assertEqual(self.codebase.latest_version, previous)
+        self.assertTrue(self.codebase.live)
+
+        oldest.unpublish()
+        self.codebase.refresh_from_db()
+        self.assertEqual(self.codebase.latest_version, previous)
+
+        previous.unpublish()
+        self.codebase.refresh_from_db()
+        last_modified = self.codebase.last_modified
+        previous.unpublish()
+        self.codebase.refresh_from_db()
+        self.assertIsNone(self.codebase.latest_version)
+        self.assertFalse(self.codebase.live)
+        self.assertEqual(self.codebase.last_modified, last_modified)
+
     def test_latest_downloadable_successor(self):
         self.codebase_release.version_number = "3.0.0"  # newer draft
         self.codebase_release.save()
