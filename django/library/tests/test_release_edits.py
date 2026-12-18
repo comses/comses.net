@@ -45,6 +45,7 @@ class PublishedMetadataEditTests(TestCase):
     def test_failed_codemeta_refresh_rolls_back_release_and_codebase_edits(self):
         doi = f"{settings.DATACITE_PREFIX}/published"
         self.release.doi = doi
+        self.release.save()
         self.release.publish()
         original = self.client.get(self.url, HTTP_ACCEPT="application/ld+json").json()
         self.assertEqual(original["@id"], f"https://doi.org/{doi}")
@@ -185,6 +186,15 @@ class PublishedMetadataEditTests(TestCase):
             self.assertNotIn("CITATION.cff", archive.namelist())
             self.assertEqual(json.loads(archive.read("codemeta.json")), self.release.codemeta_snapshot)
 
+        with patch("library.tasks.update_fs_release_metadata") as recovery, self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                self.url + "publish/",
+                {"versionNumber": self.release.version_number},
+                format="json",
+                HTTP_ACCEPT="application/json",
+            )
+            self.assertEqual(response.status_code, 200)
+        recovery.assert_called_once_with(self.release.pk)
         update_fs_release_metadata.call_local(self.release.pk)
         with ZipFile(api.archivepath) as archive:
             self.assertEqual(yaml.safe_load(archive.read("CITATION.cff"))["version"], self.release.version_number)
@@ -228,6 +238,7 @@ class PublishedMetadataEditTests(TestCase):
     def test_published_corrections_preserve_payload(self):
         doi = f"{settings.DATACITE_PREFIX}/published"
         self.release.doi = doi
+        self.release.save()
         self.release.publish()
         api = self.release.get_fs_api()
         generated = {"codemeta.json", "CITATION.cff", "LICENSE"}
@@ -532,9 +543,35 @@ class PublishedMetadataEditTests(TestCase):
         self.assertEqual(archive.stat().st_ino, inode)
         self.assertEqual(archive.read_bytes(), original)
 
+    def test_publish_uses_the_locked_draft(self):
+        edited = self.parent.releases.get(pk=self.release.pk)
+        edited.release_notes = "Updated by another editor"
+        edited.save()
+        self.release.publish()
+        self.release.refresh_from_db()
+        self.assertEqual(self.release.release_notes.raw, "Updated by another editor")
+        with ZipFile(self.release.get_fs_api().archivepath) as archive:
+            self.assertEqual(json.loads(archive.read("codemeta.json"))["releaseNotes"], "Updated by another editor")
+
+    def test_retry_restores_missing_download_from_frozen_files(self):
+        self.release.publish()
+        api = self.release.get_fs_api()
+        api.archivepath.unlink()
+        (api.sip_contents_dir / "code/some_code_file.py").write_bytes(b"changed after publication")
+        response = self.client.post(
+            self.url + "publish/",
+            {"versionNumber": self.release.version_number},
+            format="json",
+            HTTP_ACCEPT="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        with ZipFile(api.archivepath) as archive:
+            self.assertEqual(archive.read("code/some_code_file.py"), b"print('hello world')")
+
     def test_withdrawal_allows_editing_and_republishing_same_version(self):
         doi = f"{settings.DATACITE_PREFIX}/withdrawn"
         self.release.doi = doi
+        self.release.save()
         self.release.publish()
         first_published_at = self.release.first_published_at
         api = self.release.get_fs_api()
@@ -564,6 +601,8 @@ class PublishedMetadataEditTests(TestCase):
         self.assertEqual(self.release.version_number, version)
         self.assertEqual(self.release.doi, doi)
         self.assertEqual(self.release.first_published_at, first_published_at)
+        self.parent.refresh_from_db()
+        self.assertEqual(self.parent.first_published_at, first_published_at)
         with ZipFile(api.archivepath) as archive:
             self.assertEqual(archive.read("docs/extra.md"), extra_doc)
 
@@ -571,6 +610,7 @@ class PublishedMetadataEditTests(TestCase):
         doi = f"{settings.DATACITE_PREFIX}/model.1"
         self.release.doi = doi
         self.release.os = OS.PLATFORM_INDEPENDENT
+        self.release.save()
         self.release.publish()
         url = self.url + "?edit"
         data = self.client.get(url, HTTP_ACCEPT="application/json").json()
@@ -630,8 +670,9 @@ class PublicationCommitTests(TransactionTestCase):
             self.assertNotEqual(api.archivepath.read_bytes(), archive)
             raise IntegrityError("publication commit failed")
 
-        with patch.object(connection, "commit", side_effect=fail_commit), self.assertRaisesRegex(
-            IntegrityError, "publication commit failed"
+        with (
+            patch.object(connection, "commit", side_effect=fail_commit),
+            self.assertRaisesRegex(IntegrityError, "publication commit failed"),
         ):
             release.publish()
         release.refresh_from_db()
@@ -657,3 +698,27 @@ class PublicationCommitTests(TransactionTestCase):
         self.assertTrue(bagit.Bag(str(api.aip_dir)).validate())
         with ZipFile(api.archivepath) as archive:
             self.assertEqual(json.loads(archive.read("codemeta.json")), self.release.codemeta_snapshot)
+
+    def test_republish_cleans_interrupted_swaps_after_commit(self):
+        release = self.release
+        release.publish()
+        release.unpublish()
+        api = release.get_fs_api()
+        interrupted = api.rootdir / ".publication-interrupted"
+        interrupted.mkdir()
+        legacy = api.rootdir / "tmpabcdef01"
+        (legacy / "previous-aip").mkdir(parents=True)
+        api.aip_dir.rename(interrupted / "previous-aip")
+        api.archivepath.rename(interrupted / "previous-archive.zip")
+        api.archivepath.write_bytes(b"uncommitted zip")
+        (api.sip_contents_dir / "code/some_code_file.py").write_bytes(b"latest submission")
+        with patch("library.tasks.sync_release_submitter_to_discourse", side_effect=RuntimeError("abort")):
+            with self.assertRaisesRegex(RuntimeError, "abort"):
+                release.publish()
+        self.assertTrue((interrupted / "previous-archive.zip").exists())
+        release.refresh_from_db()
+        release.publish()
+        self.assertFalse(interrupted.exists())
+        self.assertFalse(legacy.exists())
+        with ZipFile(api.archivepath) as archive:
+            self.assertEqual(archive.read("code/some_code_file.py"), b"latest submission")

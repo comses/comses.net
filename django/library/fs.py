@@ -550,17 +550,50 @@ class BaseCodebaseReleaseFsApi(ABC):
         elif not self.archivepath.exists():
             self._publish_verified_archive(bagit.Bag(str(self.aip_dir)))
 
-    def build_archive_from_submission(self, publication_files):
-        """Freeze the current submission and report whether CFF needs a retry."""
+    def prepare_publication(self, publication_files):
         # A failed database commit releases its row lock before filesystem undo.
         # Keep the next publisher out of this release until that undo completes.
         lock = publication_files.enter_context(self.lockfilename.open("a"))
         fcntl.flock(lock, fcntl.LOCK_EX)
+        publication_files.enter_context(self._cleanup_interrupted_publications())
+
+    def build_archive_from_submission(self, publication_files):
+        """Freeze the current submission and report whether CFF needs a retry."""
+        self.prepare_publication(publication_files)
         self.create_or_update_metadata_files(force=True)
         # The draft already has a BagIt declaration. Do not re-bag a malformed submission.
         bag = bagit.Bag(str(self.sip_dir))
         bag.save(manifests=True)
         return self._publish_archive_with_citation(bag, publication_files=publication_files)
+
+    @contextmanager
+    def _cleanup_interrupted_publications(self):
+        # Never restore an orphan over the current submission. Keep the backups
+        # until the replacement commits, while still holding the publication lock.
+        abandoned = []
+        for directory in self.rootdir.iterdir():
+            if directory.is_symlink() or not directory.is_dir():
+                continue
+            if directory.name.startswith(".publication-") or (
+                re.fullmatch(r"tmp[a-z0-9_]{8}", directory.name)
+                and ((directory / "previous-archive.zip").is_file() or (directory / "previous-aip").is_dir())
+            ):
+                abandoned.append(directory)
+        yield
+        for directory in abandoned:
+            try:
+                shutil.rmtree(directory)
+            except OSError:
+                logger.exception("Could not clean up interrupted publication %s", directory)
+
+    def recover_published_archive(self, publication_files):
+        """Restore a missing ZIP from the frozen AIP and flag a missing citation."""
+        self.prepare_publication(publication_files)
+        self.build_published_archive()
+        return not any(
+            entry.is_file() and entry.name.casefold() == self.CFF_NAME.casefold()
+            for entry in self.aip_contents_dir.iterdir()
+        )
 
     def build_review_archive(self):
         self.create_or_update_codemeta(force=True)
@@ -768,8 +801,9 @@ class BaseCodebaseReleaseFsApi(ABC):
         return False
 
     @contextmanager
-    def _archive_installation(self):
-        with TemporaryDirectory(dir=self.rootdir) as staging, ExitStack() as rollback:
+    def _archive_installation(self, publication):
+        prefix = ".publication-" if publication else None
+        with TemporaryDirectory(dir=self.rootdir, prefix=prefix) as staging, ExitStack() as rollback:
             yield Path(staging), rollback
             rollback.pop_all()
 
@@ -790,7 +824,7 @@ class BaseCodebaseReleaseFsApi(ABC):
 
         with ExitStack() as local_files:
             owner = publication_files if publication_files is not None else local_files
-            staging, rollback = owner.enter_context(self._archive_installation())
+            staging, rollback = owner.enter_context(self._archive_installation(publication_files is not None))
             snapshot = Path(bag.path)
             if changes or remove_generated_cff or snapshot != self.aip_dir:
                 snapshot = staging / "aip"

@@ -2352,12 +2352,19 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
     def _publish(self, files, *, version_number):
         codebase = self.codebase
         codebase.refresh_from_db(from_queryset=Codebase.objects.select_for_update())
-        stored_status = CodebaseRelease.objects.select_for_update().values_list("status", flat=True).get(pk=self.pk)
-        if stored_status != self.status:
+        expected_status = self.status
+        self.refresh_from_db(from_queryset=CodebaseRelease.objects.select_for_update().filter(codebase=codebase))
+        self.codebase = codebase
+        if expected_status != self.status:
             raise ValidationError(
                 {"non_field_errors": [_("The release status changed. Reload the release and try again.")]}
             )
+        from .tasks import sync_release_submitter_to_discourse, update_fs_release_metadata
+
         if self.live and version_number in (None, self.version_number):
+            api = self.get_fs_api(initialize=False)
+            if api.recover_published_archive(files):
+                transaction.on_commit(lambda release_id=self.pk: update_fs_release_metadata(release_id), robust=True)
             return
 
         candidate = self._publication_preflight(version_number)
@@ -2366,10 +2373,8 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
         codebase.live = True
         codebase.last_published_on = candidate.last_published_on
         if codebase.first_published_at is None:
-            codebase.first_published_at = candidate.last_published_on
+            codebase.first_published_at = candidate.first_published_at
         codebase.save(rebuild_release_metadata=False)
-
-        from .tasks import sync_release_submitter_to_discourse, update_fs_release_metadata
 
         if candidate.get_fs_api().build_archive_from_submission(files):
             transaction.on_commit(lambda release_id=self.id: update_fs_release_metadata(release_id), robust=True)
