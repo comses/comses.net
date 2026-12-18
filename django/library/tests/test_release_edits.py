@@ -361,7 +361,10 @@ class PublishedMetadataEditTests(TestCase):
         self.parent.title = "Updated using the legacy metadata workflow"
         self.parent.save()
         self.release.refresh_from_db()
-        (api.aip_contents_dir / "codemeta.json").write_text(self.release.codemeta_json_str)
+        snapshot = self.release.codemeta_snapshot
+        reordered = json.dumps(dict(reversed(snapshot.items())), indent=2)
+        self.assertNotEqual(reordered, self.release.codemeta_json_str)
+        (api.aip_contents_dir / "codemeta.json").write_text(reordered, encoding="utf-8")
         (api.aip_contents_dir / "CITATION.cff").write_text(self.release.cff_yaml_str)
         self.assertTrue(api.build_archive_at_dest(api.archivepath))
         before = {p.relative_to(api.aip_dir): p.read_bytes() for p in api.aip_dir.rglob("*") if p.is_file()}
@@ -401,10 +404,16 @@ class PublishedMetadataEditTests(TestCase):
         (api.aip_contents_dir / "codemeta.json").write_text(self.release.codemeta_json_str)
         old_zip = api.archivepath.read_bytes()
 
-        for name in ("code/some_code_file.py", "CITATION.cff"):
+        for name in ("code/some_code_file.py", "CITATION.cff", "codemeta.json"):
             file = api.aip_contents_dir / name
             original = file.read_bytes()
-            file.write_bytes(b"X" * len(original))
+            if name == "codemeta.json":
+                # Same size and valid JSON, but the title differs from the frozen snapshot.
+                changed = original.replace(b"Updated using", b"Altered using")
+                self.assertNotEqual(changed, original)
+                file.write_bytes(changed)
+            else:
+                file.write_bytes(b"X" * len(original))
             before = {p.relative_to(api.aip_dir): p.read_bytes() for p in api.aip_dir.rglob("*") if p.is_file()}
             with self.subTest(path=name):
                 report = StringIO()

@@ -664,6 +664,19 @@ class BaseCodebaseReleaseFsApi(ABC):
         snapshot.rename(self.aip_dir)
         rollback.callback(self.aip_dir.rename, snapshot)
 
+    def _legacy_codemeta_contents(self, path):
+        # JSONField can return the frozen snapshot in a different key order.
+        # Reproduce the legacy serialization for the caller's byte-level checksum.
+        expected_size = len(self.codemeta_contents.encode("utf-8"))
+        with path.open("rb") as stream:
+            raw = stream.read(expected_size + 1)
+        if len(raw) != expected_size:
+            raise ValueError("Archived CodeMeta size differs from the frozen snapshot")
+        archived = json.loads(raw)
+        if json.dumps(archived, sort_keys=True) != json.dumps(self.release.codemeta_snapshot, sort_keys=True):
+            raise ValueError("Archived CodeMeta differs from the frozen snapshot")
+        return json.dumps(archived, indent=2)
+
     def _inspect_legacy_aip(self, path):
         if path.is_symlink() or any(entry.is_symlink() for entry in path.rglob("*")):
             raise bagit.BagValidationError("AIP contains a symbolic link")
@@ -673,7 +686,7 @@ class BaseCodebaseReleaseFsApi(ABC):
             return bag, []
         except bagit.BagValidationError as original_error:
             generated_files = {
-                "data/codemeta.json": lambda: self.codemeta_contents,
+                "data/codemeta.json": lambda: self._legacy_codemeta_contents(path / "data/codemeta.json"),
                 f"data/{self.CFF_NAME}": lambda: self.cff_contents,
                 "data/LICENSE": lambda: self.release.license_text,
             }
