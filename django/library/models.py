@@ -4037,11 +4037,17 @@ class DataCiteRegistrationLogQuerySet(models.QuerySet):
         )
 
     def last_rejected_doi(self, action):
-        # Older failures logged "Unassigned" before the application reserved DOIs.
+        # Retain reservations previously closed on 401/403 as well. New ambiguous
+        # failures keep their processing row and never reach this fallback.
         return (
             self.filter(
                 action=action,
-                http_status__in=(HTTPStatus.BAD_REQUEST, HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN),
+                http_status__in=(
+                    HTTPStatus.BAD_REQUEST,
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    HTTPStatus.UNAUTHORIZED,
+                    HTTPStatus.FORBIDDEN,
+                ),
                 doi__startswith=f"{settings.DATACITE_PREFIX}/",
             )
             .order_by("-pk")

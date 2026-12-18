@@ -1,4 +1,5 @@
 import csv
+import json
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import chdir
 from tempfile import TemporaryDirectory
@@ -8,16 +9,17 @@ from unittest.mock import patch
 
 from core.tests.base import UserFactory
 from curator.management.commands.doi_mint_parent_codebases import mint_parent_codebases
-from datacite.errors import DataCiteBadRequestError, DataCiteForbiddenError, DataCiteNotFoundError
+from datacite.errors import DataCiteForbiddenError, DataCiteNotFoundError
 from django.conf import settings
 from django.db import connection, connections
 from django.test import TransactionTestCase
 from django.utils import timezone
+from requests import Response
 from requests.exceptions import Timeout
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 
-from library.doi import DOI_CLAIM_LEASE, DataCiteApi
+from library.doi import DOI_CLAIM_LEASE, DataCiteApi, RegistrationClient
 from library.metadata import CodeMetaConverter
 from library.models import Codebase, CodebaseRelease, DataCiteAction
 from library.tasks import schedule_mint_public_doi
@@ -30,7 +32,7 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
         self.release = factory.create_published_release(factory.create())
         self.release.peer_reviewed = True
         self.release.save(update_fields=["peer_reviewed"], rebuild_metadata=False)
-        self.registry = self.enterContext(patch("library.doi.DataCiteRESTClient", autospec=True)).return_value
+        self.registry = self.enterContext(patch("library.doi.RegistrationClient", autospec=True)).return_value
         self.enterContext(patch.object(DataCiteApi, "is_datacite_available", return_value=True))
         self.api = DataCiteApi(dry_run=False)
 
@@ -299,22 +301,39 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
         self.assertFalse(self.release.is_published)
         self.assertEqual(self.release.doi, claim.doi)
 
+    def registration_response(self, status, message, media_type="application/vnd.api+json"):
+        response = Response()
+        response.status_code = status
+        response.headers["Content-Type"] = media_type
+        response._content = json.dumps({"errors": [{"status": str(status), "title": message}]}).encode()
+        return response
+
+    def use_registration_transport(self):
+        client = RegistrationClient("test", "test", settings.DATACITE_PREFIX, test_mode=True)
+        self.api.datacite_client = client
+        return self.enterContext(patch.object(client, "_create_request")).return_value
+
     def test_retry_after_rejected_post_reuses_reserved_doi(self):
-        self.registry.public_doi.side_effect = DataCiteBadRequestError("metadata rejected")
+        transport = self.use_registration_transport()
+        transport.post.return_value = self.registration_response(422, "Invalid metadata")
         rejected, ok = self.mint()
         self.assertFalse(ok)
-        self.assertEqual(rejected.http_status, 400)
+        self.assertEqual(rejected.http_status, 422)
         self.assertFalse(self.release.datacite_logs.filter(http_status=102).exists())
         self.release.release_notes = "Corrected metadata"
         self.release.save()
-        self.registry.public_doi.side_effect = lambda payload, url, doi: doi
+        transport.post.return_value.status_code = 201
+        transport.post.return_value._content = json.dumps({"data": {"id": rejected.doi}}).encode()
         accepted, ok = self.mint()
         self.assertTrue(ok)
         self.release.refresh_from_db()
         self.assertEqual(self.release.doi, rejected.doi)
         self.assertEqual(accepted.doi, rejected.doi)
-        self.assertEqual([c.kwargs["doi"] for c in self.registry.public_doi.call_args_list], [rejected.doi] * 2)
-        self.assertTrue(self.release.datacite_logs.filter(pk=rejected.pk, http_status=400).exists())
+        self.assertEqual(
+            [json.loads(c.kwargs["body"])["data"]["attributes"]["doi"] for c in transport.post.call_args_list],
+            [rejected.doi] * 2,
+        )
+        self.assertTrue(self.release.datacite_logs.filter(pk=rejected.pk, http_status=422).exists())
 
     def test_rejected_lookup_keeps_ambiguous_claim_pending(self):
         self.registry.public_doi.side_effect = Timeout()
@@ -332,14 +351,60 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
         self.registry.public_doi.assert_called_once()
 
     def test_definitive_post_rejection_allows_withdrawal(self):
-        self.registry.public_doi.side_effect = DataCiteForbiddenError("registration forbidden")
+        transport = self.use_registration_transport()
+        transport.post.return_value = self.registration_response(400, "Invalid metadata")
         rejected, ok = self.mint()
         self.assertFalse(ok)
-        self.assertEqual(rejected.http_status, 403)
+        self.assertEqual(rejected.http_status, 400)
         self.release.unpublish()
         self.release.refresh_from_db()
         self.assertFalse(self.release.is_published)
         self.assertIsNone(self.release.doi)
+
+    def test_ambiguous_http_errors_keep_the_reservation(self):
+        transport = self.use_registration_transport()
+        for status, media_type in (
+            (401, "application/vnd.api+json"),
+            (403, "application/vnd.api+json"),
+            (429, "application/vnd.api+json"),
+            (400, "text/html"),
+            (400, "application/vnd.api+json"),
+        ):
+            with self.subTest(status=status):
+                transport.post.return_value = self.registration_response(status, "Access denied", media_type)
+                log, ok = self.mint()
+                self.assertFalse(ok)
+                self.assertEqual(log.http_status, status)
+                self.assertTrue(self.release.datacite_logs.filter(http_status=102, doi=log.doi).exists())
+                with self.assertRaisesRegex(ValidationError, "pending DOI registration"):
+                    self.release.unpublish()
+                self.release.datacite_logs.all().delete()
+
+    def test_rate_limit_retries_without_releasing_the_claim(self):
+        transport = self.use_registration_transport()
+        transport.post.return_value = self.registration_response(429, "Too many requests")
+        with patch("library.doi.DataCiteApi", return_value=self.api), self.assertRaisesRegex(RuntimeError, "pending"):
+            schedule_mint_public_doi.call_local(self.release.pk)
+        self.assertTrue(self.release.datacite_logs.filter(http_status=102).exists())
+
+    def test_conflict_after_timeout_reconciles_the_original_claim(self):
+        transport = self.use_registration_transport()
+        transport.post.side_effect = [Timeout(), self.registration_response(422, "DOI already exists")]
+        with self.assertRaises(Timeout):
+            self.mint()
+        claim = self.release.datacite_logs.get()
+        self.release.datacite_logs.update(timestamp=timezone.now() - DOI_CLAIM_LEASE)
+        found = Response()
+        found.status_code = 200
+        attributes = {"url": self.release.comses_permanent_url, "state": "findable"}
+        found._content = json.dumps({"data": {"attributes": attributes}}).encode()
+        transport.get.side_effect = [self.registration_response(404, "Missing"), found]
+        result, ok = self.mint()
+        self.assertTrue(ok)
+        self.assertEqual(result.pk, claim.pk)
+        self.release.refresh_from_db()
+        self.assertEqual(self.release.doi, claim.doi)
+        self.assertEqual(transport.get.call_count, 2)
 
     def test_expired_claim_reuses_doi_when_registry_has_no_record(self):
         self.registry.public_doi.side_effect = Timeout()

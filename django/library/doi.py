@@ -1,4 +1,5 @@
 import csv
+import json
 import logging
 import re
 from collections import defaultdict
@@ -112,6 +113,57 @@ def is_valid_doi(doi: str) -> bool:
 DOI_CLAIM_LEASE = timedelta(minutes=5)
 
 
+class RegistrationError(DataCiteError):
+    def __init__(self, response):
+        super().__init__(response.text)
+        self.status = response.status_code
+        self.metadata_rejected = False
+        if self.status not in (400, 422):
+            return
+        media_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+        if media_type != "application/vnd.api+json":
+            return
+        try:
+            body = response.json()
+        except ValueError:
+            return
+        errors = body.get("errors") if isinstance(body, dict) else None
+        self.metadata_rejected = (
+            isinstance(errors, list)
+            and bool(errors)
+            and all(
+                isinstance(error, dict)
+                and str(error.get("status")) == str(self.status)
+                and self._is_metadata_error(error)
+                for error in errors
+            )
+        )
+
+    @staticmethod
+    def _is_metadata_error(error):
+        # A generic gateway error or identifier conflict cannot establish rejection.
+        message = f"{error.get('title', '')} {error.get('detail', '')}"
+        if re.search(r"already|exists|taken|duplicate|conflict", message, re.IGNORECASE):
+            return False
+        source = error.get("source")
+        pointer = source.get("pointer") if isinstance(source, dict) else None
+        return (
+            isinstance(pointer, str) and pointer.startswith("/data/attributes/") and pointer != "/data/attributes/doi"
+        ) or bool(re.search(r"metadata|schema validation|validation failed", message, re.IGNORECASE))
+
+
+class RegistrationClient(DataCiteRESTClient):
+    def post_doi(self, data):
+        # datacite 1.4.0 loses the response headers and maps both 422 and 429
+        # to DataCiteServerError. Keep the response for claim reconciliation.
+        response = self._create_request().post(
+            "dois", body=json.dumps({"data": data}), headers={"content-type": "application/vnd.api+json"}
+        )
+        if response.status_code != HTTPStatus.CREATED:
+            raise RegistrationError(response)
+        return response.json()["data"]["id"]
+
+
 class DataCiteApi:
     """
     Wrapper around the datacite package:
@@ -152,7 +204,7 @@ class DataCiteApi:
         Raises:
             Exception: If failed to access the DataCite API.
         """
-        self.datacite_client = DataCiteRESTClient(
+        self.datacite_client = RegistrationClient(
             username=settings.DATACITE_API_USERNAME,
             password=settings.DATACITE_API_PASSWORD,
             prefix=settings.DATACITE_PREFIX,
@@ -212,8 +264,9 @@ class DataCiteApi:
                 action=action,
                 http_status=HTTPStatus.PROCESSING,
                 defaults={
-                    "doi": lambda: item.datacite_logs.last_rejected_doi(action)
-                    or f"{settings.DATACITE_PREFIX}/{uuid4().hex}",
+                    "doi": lambda: (
+                        item.datacite_logs.last_rejected_doi(action) or f"{settings.DATACITE_PREFIX}/{uuid4().hex}"
+                    ),
                     "message": "Registration pending",
                 },
             )
@@ -222,7 +275,7 @@ class DataCiteApi:
         try:
             if not created:
                 try:
-                    remote = self.datacite_client.get_metadata(claim.doi)
+                    return self._reconcile_claim(item, claim)
                 except DataCiteNotFoundError:
                     # Another worker may still be between claiming and posting. Only one
                     # retry can take over an expired claim, including after a process crash.
@@ -234,26 +287,26 @@ class DataCiteApi:
                     if not renewed:
                         claim.refresh_from_db()
                         return claim, claim.http_status == HTTPStatus.OK
-                else:
-                    if remote.get("url") != url or remote.get("state") != "findable":
-                        raise DataCitePreconditionError(
-                            f"Claimed DOI {claim.doi} does not resolve to the expected public {kind}"
-                        )
-                    # The metadata may have been edited while the POST was in flight.
-                    # An unknown hash leaves the record eligible for metadata synchronization.
-                    return self._finalize_claim(item, claim, metadata_hash="")
 
             metadata, payload = self._validate_metadata(item.datacite)
             try:
                 registered = self.datacite_client.public_doi(payload, url=url, doi=claim.doi)
-            except (DataCiteBadRequestError, DataCiteUnauthorizedError, DataCiteForbiddenError) as exc:
-                # Only a rejected first POST with an untouched lease rules out
-                # another in-flight registration. Lookup errors remain ambiguous.
-                if created and DataCiteRegistrationLog.objects.filter(
-                    pk=claim.pk, http_status=HTTPStatus.PROCESSING, timestamp=claim.timestamp
-                ).update(http_status=self.DATACITE_ERRORS_TO_STATUS_CODE[type(exc)], message=str(exc)):
+            except RegistrationError as exc:
+                if (
+                    created
+                    and exc.metadata_rejected
+                    and DataCiteRegistrationLog.objects.filter(
+                        pk=claim.pk, http_status=HTTPStatus.PROCESSING, timestamp=claim.timestamp
+                    ).update(http_status=exc.status, message=str(exc))
+                ):
                     claim.refresh_from_db()
                     return claim, False
+                # An earlier POST can become visible between the lookup and retry.
+                if not created and 400 <= exc.status < 500:
+                    try:
+                        return self._reconcile_claim(item, claim)
+                    except DataCiteNotFoundError:
+                        pass
                 raise
             if registered != claim.doi:
                 raise DataCiteError(f"DataCite returned an unexpected DOI for {claim.doi}")
@@ -262,11 +315,21 @@ class DataCiteApi:
                 action=action,
                 doi=claim.doi,
                 message=str(exc),
-                http_status=self.DATACITE_ERRORS_TO_STATUS_CODE[type(exc)],
+                http_status=exc.status
+                if isinstance(exc, RegistrationError)
+                else self.DATACITE_ERRORS_TO_STATUS_CODE[type(exc)],
                 metadata_hash=claim.metadata_hash,
             )
             return log, False
         return self._finalize_claim(item, claim, metadata.hash())
+
+    def _reconcile_claim(self, item, claim):
+        remote = self.datacite_client.get_metadata(claim.doi)
+        if remote.get("url") != item.comses_permanent_url or remote.get("state") != "findable":
+            kind = "release" if isinstance(item, CodebaseRelease) else "codebase"
+            raise DataCitePreconditionError(f"Claimed DOI {claim.doi} does not resolve to the expected public {kind}")
+        # A concurrent edit may have changed the metadata since the original POST.
+        return self._finalize_claim(item, claim, metadata_hash="")
 
     def _finalize_claim(self, target, claim, metadata_hash):
         try:

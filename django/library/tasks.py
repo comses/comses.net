@@ -190,6 +190,6 @@ def schedule_mint_public_doi(release_id: int, dry_run: bool = False):
 
     release = CodebaseRelease.objects.get(id=release_id)
     log, ok = DataCiteApi(dry_run=dry_run).mint_public_doi(release)
-    if not ok and (log.http_status == HTTPStatus.PROCESSING or log.http_status >= 500):
+    if not ok and (log.http_status in (HTTPStatus.PROCESSING, HTTPStatus.TOO_MANY_REQUESTS) or log.http_status >= 500):
         raise RuntimeError(f"Release {release_id} DOI registration pending or unavailable: {log.message}")
     return log, ok
