@@ -98,7 +98,7 @@ from .models import (
     GitHubIntegrationConfiguration,
 )
 from wagtail.models import Site
-from .models import GitRefSyncState, ImportedReleaseSyncState
+from .models import GitRefSyncState, ImportedReleaseSyncState, publication_transaction
 from .permissions import (
     CodebaseReleaseUnpublishedFilePermissions,
     GitHubIntegrationPermission,
@@ -1287,12 +1287,12 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
 
     @extend_schema(request=CodebaseReleasePublishSerializer)
     @action(detail=True, methods=["post"])
-    @transaction.atomic
     def publish(self, request, **kwargs):
         serializer = CodebaseReleasePublishSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        codebase_release = self.get_object()
-        codebase_release.publish(version_number=serializer.validated_data["version_number"])
+        with publication_transaction() as publish:
+            codebase_release = self.get_object()
+            publish(codebase_release, version_number=serializer.validated_data["version_number"])
         return Response(data=codebase_release.version_number, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["post"])

@@ -11,8 +11,8 @@ from django.conf import settings
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import transaction
-from django.test import TestCase
+from django.db import IntegrityError, connection, transaction
+from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from rest_framework.test import APIClient
 
@@ -472,14 +472,16 @@ class PublishedMetadataEditTests(TestCase):
         api = self.release.get_fs_api()
         publish_url = self.url + "publish/"
         payload = {"versionNumber": self.release.version_number}
-        with transaction.atomic():
-            response = self.client.post(publish_url, payload, format="json", HTTP_ACCEPT="application/json")
-            self.assertEqual(response.status_code, 200, response.data)
-            self.assertTrue(api.aip_dir.is_dir())
-            transaction.set_rollback(True)
+        with (
+            patch("library.tasks.sync_release_submitter_to_discourse", side_effect=RuntimeError("abort publication")),
+            self.assertRaisesRegex(RuntimeError, "abort publication"),
+        ):
+            self.client.post(publish_url, payload, format="json", HTTP_ACCEPT="application/json")
 
         self.release.refresh_from_db()
         self.assertFalse(self.release.is_published)
+        self.assertFalse(api.aip_dir.exists())
+        self.assertFalse(api.archivepath.exists())
         category = FileCategories.code
         response = self.client.delete(api.get_absolute_url(category, "some_code_file.py"))
         self.assertEqual(response.status_code, 202, response.data)
@@ -501,6 +503,34 @@ class PublishedMetadataEditTests(TestCase):
         with ZipFile(api.archivepath) as archive:
             self.assertEqual(archive.read("code/replacement.py"), replacement)
             self.assertNotIn("code/some_code_file.py", archive.namelist())
+
+    def test_repeated_same_version_publish_post_is_idempotent(self):
+        url = self.url + "publish/"
+        payload = {"versionNumber": self.release.version_number}
+        self.release.peer_reviewed = True
+        self.release.save(update_fields=["peer_reviewed"], rebuild_metadata=False)
+        with (
+            patch("library.tasks.schedule_mint_public_doi") as mint,
+            patch("library.tasks.sync_release_submitter_to_discourse") as sync,
+        ):
+            first = self.client.post(url, payload, format="json", HTTP_ACCEPT="application/json")
+            self.assertEqual(first.status_code, 200, first.data)
+            self.release.refresh_from_db()
+            published = self.release.last_published_on
+            archive = self.release.get_fs_api().archivepath
+            original = archive.read_bytes()
+            inode = archive.stat().st_ino
+            retry = self.client.post(url, payload, format="json", HTTP_ACCEPT="application/json")
+            self.assertEqual(retry.status_code, 200, retry.data)
+            self.assertEqual(retry.data, first.data)
+            conflict = self.client.post(url, {"versionNumber": "9.0.0"}, format="json", HTTP_ACCEPT="application/json")
+            self.assertEqual(conflict.status_code, 400, conflict.data)
+            sync.assert_called_once()
+            mint.assert_called_once()
+        self.release.refresh_from_db()
+        self.assertEqual(self.release.last_published_on, published)
+        self.assertEqual(archive.stat().st_ino, inode)
+        self.assertEqual(archive.read_bytes(), original)
 
     def test_withdrawal_allows_editing_and_republishing_same_version(self):
         doi = f"{settings.DATACITE_PREFIX}/withdrawn"
@@ -574,3 +604,56 @@ class PublishedMetadataEditTests(TestCase):
         self.assertFalse(self.release.documentation)
         self.assertFalse(self.release.submitted_package)
         self.assertEqual(self.release.release_notes.raw, "Corrected description")
+
+
+class PublicationCommitTests(TransactionTestCase):
+    def setUp(self):
+        owner = UserFactory().create(first_name="Alex", last_name="Modeler")
+        parent = CodebaseFactory(submitter=owner).create()
+        self.release = ReleaseSetup.setUpPublishableDraftRelease(parent)
+
+    def test_failed_republication_commit_restores_previous_artifacts(self):
+        release = self.release
+        release.publish()
+        api = release.get_fs_api()
+        archive = api.archivepath.read_bytes()
+
+        def aip_files():
+            return {p.relative_to(api.aip_dir): p.read_bytes() for p in api.aip_dir.rglob("*") if p.is_file()}
+
+        original = aip_files()
+        release.unpublish()
+        (api.sip_contents_dir / "code/some_code_file.py").write_bytes(b"republished content")
+
+        def fail_commit():
+            self.assertTrue(type(release).objects.get(pk=release.pk).is_published)
+            self.assertNotEqual(api.archivepath.read_bytes(), archive)
+            raise IntegrityError("publication commit failed")
+
+        with patch.object(connection, "commit", side_effect=fail_commit), self.assertRaisesRegex(
+            IntegrityError, "publication commit failed"
+        ):
+            release.publish()
+        release.refresh_from_db()
+        self.assertFalse(release.is_published)
+        self.assertEqual(api.archivepath.read_bytes(), archive)
+        self.assertEqual(aip_files(), original)
+
+    def test_post_commit_failure_preserves_published_artifacts(self):
+        def unavailable():
+            raise RuntimeError("queue unavailable")
+
+        def enqueue(release_id):
+            transaction.on_commit(unavailable)
+
+        with (
+            patch("library.tasks.sync_release_submitter_to_discourse", side_effect=enqueue),
+            self.assertRaisesRegex(RuntimeError, "queue unavailable"),
+        ):
+            self.release.publish()
+        self.release.refresh_from_db()
+        self.assertTrue(self.release.is_published)
+        api = self.release.get_fs_api()
+        self.assertTrue(bagit.Bag(str(api.aip_dir)).validate())
+        with ZipFile(api.archivepath) as archive:
+            self.assertEqual(json.loads(archive.read("codemeta.json")), self.release.codemeta_snapshot)

@@ -1,5 +1,6 @@
 from contextlib import ExitStack, contextmanager
 from abc import ABC, abstractmethod
+import fcntl
 import hashlib
 import json
 import requests
@@ -549,15 +550,17 @@ class BaseCodebaseReleaseFsApi(ABC):
         elif not self.archivepath.exists():
             self._publish_verified_archive(bagit.Bag(str(self.aip_dir)))
 
-    def build_archive_from_submission(self):
+    def build_archive_from_submission(self, publication_files):
         """Freeze the current submission and report whether CFF needs a retry."""
-        # A failed transaction can leave these paths behind. Freeze the current SIP
-        # on every transition to published, including after an operator withdrawal.
+        # A failed database commit releases its row lock before filesystem undo.
+        # Keep the next publisher out of this release until that undo completes.
+        lock = publication_files.enter_context(self.lockfilename.open("a"))
+        fcntl.flock(lock, fcntl.LOCK_EX)
         self.create_or_update_metadata_files(force=True)
         # The draft already has a BagIt declaration. Do not re-bag a malformed submission.
         bag = bagit.Bag(str(self.sip_dir))
         bag.save(manifests=True)
-        return self._publish_archive_with_citation(bag)
+        return self._publish_archive_with_citation(bag, publication_files=publication_files)
 
     def build_review_archive(self):
         self.create_or_update_codemeta(force=True)
@@ -743,12 +746,12 @@ class BaseCodebaseReleaseFsApi(ABC):
                 rollback.pop_all()
         return changes
 
-    def _publish_archive_with_citation(self, bag, generated=()):
+    def _publish_archive_with_citation(self, bag, generated=(), *, publication_files=None):
         """Publish required metadata and report whether optional CFF generation failed."""
         cff_entry = f"data/{self.CFF_NAME}"
         has_generated_cff = bag.info.get(self.GENERATED_CFF_TAG) == "true"
         if not has_generated_cff and any(path.casefold() == cff_entry.casefold() for path in bag.payload_entries()):
-            self._publish_verified_archive(bag, generated)
+            self._publish_verified_archive(bag, generated, publication_files=publication_files)
             return False
 
         with TemporaryDirectory(dir=self.rootdir) as staging:
@@ -757,12 +760,20 @@ class BaseCodebaseReleaseFsApi(ABC):
                 cff.write_text(self.cff_contents, encoding="utf-8")
             except Exception:
                 logger.exception("Could not generate CITATION.cff for release %s", self.release_id)
-                self._publish_verified_archive(bag, generated, remove_generated_cff=has_generated_cff)
+                self._publish_verified_archive(
+                    bag, generated, remove_generated_cff=has_generated_cff, publication_files=publication_files
+                )
                 return True
-            self._publish_verified_archive(bag, (*generated, cff))
+            self._publish_verified_archive(bag, (*generated, cff), publication_files=publication_files)
         return False
 
-    def _publish_verified_archive(self, bag, generated=(), *, remove_generated_cff=False):
+    @contextmanager
+    def _archive_installation(self):
+        with TemporaryDirectory(dir=self.rootdir) as staging, ExitStack() as rollback:
+            yield Path(staging), rollback
+            rollback.pop_all()
+
+    def _publish_verified_archive(self, bag, generated=(), *, remove_generated_cff=False, publication_files=None):
         # Capture the trusted checksums before regenerating any manifest.
         bag.validate()
         expected = self._payload_checksums(bag)
@@ -777,8 +788,9 @@ class BaseCodebaseReleaseFsApi(ABC):
         if remove_generated_cff:
             expected.pop(f"data/{self.CFF_NAME}", None)
 
-        with TemporaryDirectory(dir=self.rootdir) as staging:
-            staging = Path(staging)
+        with ExitStack() as local_files:
+            owner = publication_files if publication_files is not None else local_files
+            staging, rollback = owner.enter_context(self._archive_installation())
             snapshot = Path(bag.path)
             if changes or remove_generated_cff or snapshot != self.aip_dir:
                 snapshot = staging / "aip"
@@ -803,11 +815,16 @@ class BaseCodebaseReleaseFsApi(ABC):
                 raise FileNotFoundError(snapshot / "data")
             self._verify_zip(archive, expected)
 
-            with ExitStack() as rollback:
-                if snapshot != self.aip_dir:
-                    self._install_aip(snapshot, rollback)
-                archive.replace(self.archivepath)
-                rollback.pop_all()
+            if snapshot != self.aip_dir:
+                self._install_aip(snapshot, rollback)
+            if publication_files is not None:
+                if self.archivepath.exists():
+                    previous = staging / "previous-archive.zip"
+                    previous.hardlink_to(self.archivepath)
+                    rollback.callback(previous.replace, self.archivepath)
+                else:
+                    rollback.callback(self.archivepath.unlink, missing_ok=True)
+            archive.replace(self.archivepath)
 
     def create_or_update_metadata_files(self, force=False):
         written = []

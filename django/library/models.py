@@ -12,6 +12,7 @@ import semver
 from packaging.version import Version
 from abc import ABC
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from datetime import date, timedelta
 from http import HTTPStatus
@@ -70,6 +71,21 @@ from .metadata import CodeMetaConverter, DataCiteConverter, CitationFileFormatCo
 logger = logging.getLogger(__name__)
 
 DOI_SUFFIX_PATTERN = re.compile(r"[-._;()/:a-zA-Z0-9]+\Z")
+
+
+@contextmanager
+def publication_transaction():
+    """Hold archive replacements until the outer database transaction commits."""
+    with ExitStack() as files, transaction.atomic(durable=True):
+        # Disarm rollback before any post-commit integrations can raise.
+        transaction.on_commit(files.close)
+
+        def publish(release, *, version_number=None):
+            release._publish(files, version_number=version_number)
+
+        yield publish
+        if transaction.get_rollback():
+            raise transaction.TransactionManagementError("Publication transaction was marked for rollback")
 
 
 # Cherry picked from
@@ -2329,8 +2345,11 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
 
             return existing_release_contributor
 
-    @transaction.atomic
     def publish(self, *, version_number=None):
+        with publication_transaction() as publish:
+            publish(self, version_number=version_number)
+
+    def _publish(self, files, *, version_number):
         codebase = self.codebase
         codebase.refresh_from_db(from_queryset=Codebase.objects.select_for_update())
         stored_status = CodebaseRelease.objects.select_for_update().values_list("status", flat=True).get(pk=self.pk)
@@ -2338,7 +2357,7 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             raise ValidationError(
                 {"non_field_errors": [_("The release status changed. Reload the release and try again.")]}
             )
-        if self.live and version_number is None:
+        if self.live and version_number in (None, self.version_number):
             return
 
         candidate = self._publication_preflight(version_number)
@@ -2352,7 +2371,7 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
 
         from .tasks import sync_release_submitter_to_discourse, update_fs_release_metadata
 
-        if candidate.get_fs_api().build_archive_from_submission():
+        if candidate.get_fs_api().build_archive_from_submission(files):
             transaction.on_commit(lambda release_id=self.id: update_fs_release_metadata(release_id), robust=True)
         self.refresh_from_db()
 
