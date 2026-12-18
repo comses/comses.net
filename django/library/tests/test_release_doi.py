@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from core.tests.base import UserFactory
 from curator.management.commands.doi_mint_parent_codebases import mint_parent_codebases
-from datacite.errors import DataCiteNotFoundError
+from datacite.errors import DataCiteBadRequestError, DataCiteForbiddenError, DataCiteNotFoundError
 from django.conf import settings
 from django.db import connection, connections
 from django.test import TransactionTestCase
@@ -298,6 +298,48 @@ class ReleaseDoiRegistrationTests(TransactionTestCase):
         self.release.refresh_from_db()
         self.assertFalse(self.release.is_published)
         self.assertEqual(self.release.doi, claim.doi)
+
+    def test_retry_after_rejected_post_reuses_reserved_doi(self):
+        self.registry.public_doi.side_effect = DataCiteBadRequestError("metadata rejected")
+        rejected, ok = self.mint()
+        self.assertFalse(ok)
+        self.assertEqual(rejected.http_status, 400)
+        self.assertFalse(self.release.datacite_logs.filter(http_status=102).exists())
+        self.release.release_notes = "Corrected metadata"
+        self.release.save()
+        self.registry.public_doi.side_effect = lambda payload, url, doi: doi
+        accepted, ok = self.mint()
+        self.assertTrue(ok)
+        self.release.refresh_from_db()
+        self.assertEqual(self.release.doi, rejected.doi)
+        self.assertEqual(accepted.doi, rejected.doi)
+        self.assertEqual([c.kwargs["doi"] for c in self.registry.public_doi.call_args_list], [rejected.doi] * 2)
+        self.assertTrue(self.release.datacite_logs.filter(pk=rejected.pk, http_status=400).exists())
+
+    def test_rejected_lookup_keeps_ambiguous_claim_pending(self):
+        self.registry.public_doi.side_effect = Timeout()
+        with self.assertRaises(Timeout):
+            self.mint()
+        claim = self.release.datacite_logs.get()
+        self.registry.get_metadata.side_effect = DataCiteForbiddenError("lookup forbidden")
+        log, ok = self.mint()
+        self.assertFalse(ok)
+        self.assertEqual(log.http_status, 403)
+        claim.refresh_from_db()
+        self.assertEqual(claim.http_status, 102)
+        with self.assertRaisesRegex(ValidationError, "pending DOI registration"):
+            self.release.unpublish()
+        self.registry.public_doi.assert_called_once()
+
+    def test_definitive_post_rejection_allows_withdrawal(self):
+        self.registry.public_doi.side_effect = DataCiteForbiddenError("registration forbidden")
+        rejected, ok = self.mint()
+        self.assertFalse(ok)
+        self.assertEqual(rejected.http_status, 403)
+        self.release.unpublish()
+        self.release.refresh_from_db()
+        self.assertFalse(self.release.is_published)
+        self.assertIsNone(self.release.doi)
 
     def test_expired_claim_reuses_doi_when_registry_has_no_record(self):
         self.registry.public_doi.side_effect = Timeout()

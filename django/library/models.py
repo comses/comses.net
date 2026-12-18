@@ -4031,6 +4031,19 @@ class DataCiteRegistrationLogQuerySet(models.QuerySet):
             message="Mock log entry for testing",
         )
 
+    def last_rejected_doi(self, action):
+        # Older failures logged "Unassigned" before the application reserved DOIs.
+        return (
+            self.filter(
+                action=action,
+                http_status__in=(HTTPStatus.BAD_REQUEST, HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN),
+                doi__startswith=f"{settings.DATACITE_PREFIX}/",
+            )
+            .order_by("-pk")
+            .values_list("doi", flat=True)
+            .first()
+        )
+
     def latest_entry(self, codebase_or_release, **kwargs):
         """
         Returns the latest "successful" (200 status code from DataCite)

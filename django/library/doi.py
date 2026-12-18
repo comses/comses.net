@@ -211,7 +211,11 @@ class DataCiteApi:
             claim, created = item.datacite_logs.get_or_create(
                 action=action,
                 http_status=HTTPStatus.PROCESSING,
-                defaults={"doi": f"{settings.DATACITE_PREFIX}/{uuid4().hex}", "message": "Registration pending"},
+                defaults={
+                    "doi": lambda: item.datacite_logs.last_rejected_doi(action)
+                    or f"{settings.DATACITE_PREFIX}/{uuid4().hex}",
+                    "message": "Registration pending",
+                },
             )
 
         url = item.comses_permanent_url
@@ -240,7 +244,17 @@ class DataCiteApi:
                     return self._finalize_claim(item, claim, metadata_hash="")
 
             metadata, payload = self._validate_metadata(item.datacite)
-            registered = self.datacite_client.public_doi(payload, url=url, doi=claim.doi)
+            try:
+                registered = self.datacite_client.public_doi(payload, url=url, doi=claim.doi)
+            except (DataCiteBadRequestError, DataCiteUnauthorizedError, DataCiteForbiddenError) as exc:
+                # Only a rejected first POST with an untouched lease rules out
+                # another in-flight registration. Lookup errors remain ambiguous.
+                if created and DataCiteRegistrationLog.objects.filter(
+                    pk=claim.pk, http_status=HTTPStatus.PROCESSING, timestamp=claim.timestamp
+                ).update(http_status=self.DATACITE_ERRORS_TO_STATUS_CODE[type(exc)], message=str(exc)):
+                    claim.refresh_from_db()
+                    return claim, False
+                raise
             if registered != claim.doi:
                 raise DataCiteError(f"DataCite returned an unexpected DOI for {claim.doi}")
         except DataCiteError as exc:
