@@ -20,9 +20,11 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         generated_at = now().astimezone(UTC)
-        cutoffs = [datetime(generated_at.year - 1, month, 15, tzinfo=UTC) for month in (9, 12)]
-        cutoffs.extend(datetime(generated_at.year, month, 15, tzinfo=UTC) for month in (3, 6, 9, 12))
+        # Include the entire 15th in the closing issue. The next issue starts at midnight on the 16th.
+        cutoffs = [datetime(generated_at.year - 1, month, 16, tzinfo=UTC) for month in (9, 12)]
+        cutoffs.extend(datetime(generated_at.year, month, 16, tzinfo=UTC) for month in (3, 6, 9, 12))
         start, end = [cutoff for cutoff in cutoffs if cutoff <= generated_at][-2:]
+        last_included = end - datetime.resolution
         year_start = datetime(end.year, 1, 1, tzinfo=UTC)
         quarter = f"{end.year}-Q{end.month // 3}"
 
@@ -35,7 +37,7 @@ class Command(BaseCommand):
 
         downloads = (
             CodebaseReleaseDownload.objects.for_published_releases()
-            .recorded_between(min(start, year_start), end - datetime.resolution)
+            .recorded_between(min(start, year_start), last_included)
             .aggregate(
                 quarter_download_requests=Count("pk", filter=Q(date_created__gte=start)),
                 year_to_date_download_requests=Count("pk", filter=Q(date_created__gte=year_start)),
@@ -45,7 +47,7 @@ class Command(BaseCommand):
         row = {
             "quarter": quarter,
             "quarter_start": start.date(),
-            "quarter_end": end.date(),
+            "quarter_end": last_included.date(),
             "generated_at_utc": generated_at.isoformat(),
             **downloads,
             "current_full_members": members["total"],
