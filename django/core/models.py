@@ -1,6 +1,6 @@
 import logging
 import pathlib
-from datetime import timedelta
+from datetime import UTC, timedelta
 from enum import Enum
 
 from allauth.account.models import EmailAddress
@@ -14,7 +14,7 @@ from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.db import models, transaction
 from django.db.models.fields.json import KT
-from django.db.models.functions import Abs, Cast
+from django.db.models.functions import Abs, Cast, ExtractYear
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.functional import cached_property
@@ -473,7 +473,25 @@ class MemberProfileQuerySet(models.QuerySet):
         return self.prefetch_related("tags")
 
     def full_members(self, **kwargs):
-        return ComsesGroups.FULL_MEMBER.member_profiles(**kwargs)
+        return self.filter(user__in=ComsesGroups.FULL_MEMBER.users(**kwargs))
+
+    def signup_counts_by_year(self):
+        return (
+            self.values(year=ExtractYear("user__date_joined", tzinfo=UTC))
+            .annotate(total=models.Count("*"))
+            .order_by("year")
+        )
+
+    def membership_totals(self, signup_start=None, signup_end=None):
+        counts = {"total": models.Count("*")}
+        if signup_start is not None or signup_end is not None:
+            signups = models.Q()
+            if signup_start is not None:
+                signups &= models.Q(user__date_joined__gte=signup_start)
+            if signup_end is not None:
+                signups &= models.Q(user__date_joined__lt=signup_end)
+            counts["signups"] = models.Count("pk", filter=signups)
+        return self.aggregate(**counts)
 
     def editors(self, **kwargs):
         return ComsesGroups.EDITOR.member_profiles(**kwargs)

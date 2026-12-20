@@ -1,18 +1,19 @@
 import logging
-import pandas as pd
 from collections import defaultdict
-from django.db import connection
-from django.core.cache import cache
-from django.db.models import Count, F
+from datetime import UTC, datetime
 
-from core.models import MemberProfile, ComsesGroups
-from library.models import CodebaseRelease, CodebaseReleaseDownload, Codebase
+import pandas as pd
+from core.models import MemberProfile
+from django.core.cache import cache
+from django.db import connection
+from django.db.models import Count, F
+from library.models import Codebase, CodebaseRelease, CodebaseReleaseDownload
 
 logger = logging.getLogger(__name__)
 
 
 class Metrics:
-    REDIS_METRICS_KEY = "all_comses_metrics"
+    REDIS_METRICS_KEY = "all_comses_metrics:v2"
     DEFAULT_METRICS_CACHE_TIMEOUT = 60 * 60 * 24 * 7  # 1 week
     MINIMUM_CATEGORY_COUNT = 10  # the threshold at which we group all other nominal values into an "other" category
 
@@ -94,19 +95,9 @@ class Metrics:
             }]
         },
         """
-        total_counts = list(
-            MemberProfile.objects.public()
-            .values(year=F("user__date_joined__year"))
-            .annotate(total=Count("year"))
-            .order_by("year")
-        )
-        full_member_counts = list(
-            ComsesGroups.FULL_MEMBER.users()
-            .values(year=F("date_joined__year"))
-            .annotate(total=Count("year"))
-            .order_by("year")
-        )
-        min_start_year = min(total_counts[0]["year"], full_member_counts[0]["year"])
+        total_counts = list(MemberProfile.objects.public().signup_counts_by_year())
+        full_member_counts = list(MemberProfile.objects.full_members().signup_counts_by_year())
+        min_start_year = min((row["year"] for row in total_counts + full_member_counts), default=datetime.now(UTC).year)
         member_metrics = {
             "totalMembers": {
                 "title": "Total Members",
@@ -120,12 +111,12 @@ class Metrics:
                 ],
             },
             "fullMembers": {
-                "title": "Full Members",
+                "title": "Current Full Members by Account Signup Year",
                 "yLabel": "# Members",
                 "startYear": min_start_year,
                 "series": [
                     {
-                        "name": "Full Members",
+                        "name": "Accounts of Current Full Members",
                         "data": self.to_timeseries(full_member_counts, min_start_year),
                     }
                 ],
@@ -161,12 +152,9 @@ class Metrics:
             .order_by("year")
         )
 
-        release_downloads = list(
-            CodebaseReleaseDownload.objects.values(year=F("date_created__year"))
-            .annotate(total=Count("year"))
-            .order_by("year")
-        )
+        release_downloads = list(CodebaseReleaseDownload.objects.for_published_releases().counts_by_year())
         min_start_year = total_models_by_year[0]["year"]
+        download_start_year = min(min_start_year, release_downloads[0]["year"]) if release_downloads else min_start_year
         model_metrics = {
             "totalModels": {
                 "title": "Total Models",
@@ -191,13 +179,13 @@ class Metrics:
                 ],
             },
             "totalDownloads": {
-                "title": "Total Downloads",
-                "yLabel": "# Downloads",
-                "startYear": min_start_year,
+                "title": "Recorded Model Download Requests",
+                "yLabel": "# Download Requests",
+                "startYear": download_start_year,
                 "series": [
                     {
-                        "name": "Model Downloads",
-                        "data": self.to_timeseries(release_downloads, min_start_year),
+                        "name": "Model Download Requests",
+                        "data": self.to_timeseries(release_downloads, download_start_year),
                     }
                 ],
             },

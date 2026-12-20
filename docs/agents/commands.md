@@ -33,6 +33,18 @@ docker compose logs [server|worker|scheduler|vite|...] # service logs
 docker compose exec vite npm run tls # vue tests, lint, prettier
 ```
 
+## Quarterly Digest Statistics
+
+The scheduler checks at 06:25 UTC each day and saves the latest completed
+calendar quarter once under `/shared/statistics/digest/YYYY-QN.csv`. The file
+includes quarter and year-to-date download requests for published releases,
+current full members, and how many current full members created their accounts
+during the quarter. Membership counts are taken when the report runs.
+
+```bash
+docker compose exec scheduler ./manage.py digest_statistics
+```
+
 ## Backup And Restore Workflow (Borg)
 
 For a fresh installation, rebuild or recovery drill, use the application-owned
