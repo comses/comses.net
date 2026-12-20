@@ -1,6 +1,6 @@
 import csv
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -13,19 +13,18 @@ from library.models import CodebaseReleaseDownload
 
 
 class Command(BaseCommand):
-    help = "Write aggregate CoMSES Digest statistics for the latest completed UTC calendar quarter."
+    help = "Write aggregate CoMSES Digest statistics for the latest completed Digest issue window."
 
     def add_arguments(self, parser):
         parser.add_argument("--directory", help="Output directory. Defaults to /shared/statistics/digest.")
 
     def handle(self, *args, **options):
         generated_at = now().astimezone(UTC)
-        current_quarter_month = 1 + ((generated_at.month - 1) // 3) * 3
-        end = datetime(generated_at.year, current_quarter_month, 1, tzinfo=UTC)
-        last_day = end - timedelta(days=1)
-        start = last_day.replace(month=last_day.month - 2, day=1)
-        year_start = start.replace(month=1)
-        quarter = f"{start.year}-Q{last_day.month // 3}"
+        cutoffs = [datetime(generated_at.year - 1, month, 15, tzinfo=UTC) for month in (9, 12)]
+        cutoffs.extend(datetime(generated_at.year, month, 15, tzinfo=UTC) for month in (3, 6, 9, 12))
+        start, end = [cutoff for cutoff in cutoffs if cutoff <= generated_at][-2:]
+        year_start = datetime(end.year, 1, 1, tzinfo=UTC)
+        quarter = f"{end.year}-Q{end.month // 3}"
 
         directory = (
             Path(options["directory"]) if options["directory"] else Path(settings.SHARE_DIR) / "statistics/digest"
@@ -36,17 +35,17 @@ class Command(BaseCommand):
 
         downloads = (
             CodebaseReleaseDownload.objects.for_published_releases()
-            .recorded_between(year_start, end - datetime.resolution)
+            .recorded_between(min(start, year_start), end - datetime.resolution)
             .aggregate(
                 quarter_download_requests=Count("pk", filter=Q(date_created__gte=start)),
-                year_to_date_download_requests=Count("pk"),
+                year_to_date_download_requests=Count("pk", filter=Q(date_created__gte=year_start)),
             )
         )
         members = MemberProfile.objects.full_members().membership_totals(signup_start=start, signup_end=end)
         row = {
             "quarter": quarter,
             "quarter_start": start.date(),
-            "quarter_end": last_day.date(),
+            "quarter_end": end.date(),
             "generated_at_utc": generated_at.isoformat(),
             **downloads,
             "current_full_members": members["total"],

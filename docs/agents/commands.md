@@ -36,10 +36,16 @@ docker compose exec vite npm run tls # vue tests, lint, prettier
 ## Quarterly Digest Statistics
 
 The scheduler checks at 06:25 UTC each day and saves the latest completed
-calendar quarter once under `/shared/statistics/digest/YYYY-QN.csv`. The file
-includes quarter and year-to-date download requests for published releases,
-current full members, and how many current full members created their accounts
-during the quarter. Membership counts are taken when the report runs.
+Digest issue window once under `/shared/statistics/digest/YYYY-QN.csv`. The
+cutoffs are March 15, June 15, September 15, and December 15 at midnight UTC.
+Each window includes its opening cutoff and ends just before the next cutoff.
+For example, `2026-Q4.csv` covers September 15 through December 14 UTC and
+records December 15 as its exclusive `quarter_end` date.
+
+The file includes download requests for published releases during the issue
+window and from January 1 of the issue year up to its closing cutoff. It also
+includes current full members and how many of them created their accounts during
+the issue window. Membership counts are taken when the report runs.
 
 ```bash
 docker compose exec scheduler ./manage.py digest_statistics
