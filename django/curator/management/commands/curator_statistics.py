@@ -9,6 +9,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db.models import Count, Max, Q
+from django.utils.timezone import now
 from library.models import (
     Codebase,
     CodebaseRelease,
@@ -20,7 +21,17 @@ from library.models import (
 class Command(BaseCommand):
     help = "Export curator statistics CSVs. By default, report from January 1 through today (UTC)."
 
-    default_aggregations = "release,codebase,ip,new,reviewed,summary,downloads,download-total,full-members"
+    aggregation_names = (
+        "release",
+        "codebase",
+        "ip",
+        "new",
+        "reviewed",
+        "summary",
+        "downloads",
+        "download-total",
+        "full-members",
+    )
 
     def add_arguments(self, parser):
         parser.add_argument("--from", help="Inclusive start date (yyyy-mm-dd). Defaults to January 1 of this year.")
@@ -39,11 +50,12 @@ class Command(BaseCommand):
             help="directory to store statistics in",
             default="/shared/statistics",
         )
+        default_aggregations = ",".join(self.aggregation_names)
         parser.add_argument(
             "--aggregations",
             "-a",
-            default=self.default_aggregations,
-            help=f"Comma-separated list of exports. Defaults to {self.default_aggregations}.",
+            default=default_aggregations,
+            help=f"Comma-separated list of exports. Defaults to {default_aggregations}.",
         )
 
     def export_download_total(self, downloads, directory, from_date, to_date):
@@ -53,14 +65,14 @@ class Command(BaseCommand):
             writer.writerow(["from_date", "to_date", "total_model_downloads"])
             writer.writerow([from_date, to_date, total])
 
-    def export_full_member_totals(self, directory, members_since):
+    def export_full_member_totals(self, directory, as_of, members_since):
         counts = {"total_full_members": Count("pk")}
         if members_since is not None:
             cutoff = datetime.combine(members_since, time.min, tzinfo=UTC)
-            counts["full_members_joined_since"] = Count("pk", filter=Q(user__date_joined__gte=cutoff))
-        totals = MemberProfile.objects.full_members().aggregate(**counts)
+            counts["full_members_with_accounts_created_since"] = Count("pk", filter=Q(user__date_joined__gte=cutoff))
+        totals = {"as_of_utc": as_of, **MemberProfile.objects.full_members().aggregate(**counts)}
         if members_since is not None:
-            totals["account_joined_since"] = members_since
+            totals["account_created_cutoff"] = members_since
         with open(os.path.join(directory, "total_full_members.csv"), "w", newline="") as out:
             writer = csv.DictWriter(out, fieldnames=list(totals))
             writer.writeheader()
@@ -262,7 +274,7 @@ class Command(BaseCommand):
         ```
         """
         directory = options["directory"]
-        today = datetime.now(UTC).date()
+        today = now().astimezone(UTC).date()
         try:
             from_date = date.fromisoformat(options["from"]) if options["from"] else today.replace(month=1, day=1)
             to_date = date.fromisoformat(options["to"]) if options["to"] else today
@@ -274,6 +286,10 @@ class Command(BaseCommand):
         start = datetime.combine(from_date, time.min, tzinfo=UTC)
         end = datetime.combine(to_date, time.max, tzinfo=UTC)
         aggregations = {aggregation.strip() for aggregation in options["aggregations"].split(",")}
+        unknown = aggregations.difference(self.aggregation_names)
+        if unknown:
+            names = ", ".join(repr(name) for name in sorted(unknown))
+            raise CommandError(f"Unknown aggregation(s): {names}. Choose from {', '.join(self.aggregation_names)}.")
 
         os.makedirs(directory, exist_ok=True)
         downloads = CodebaseReleaseDownload.objects.filter(
@@ -282,7 +298,7 @@ class Command(BaseCommand):
         if "download-total" in aggregations:
             self.export_download_total(downloads, directory, from_date, to_date)
         if "full-members" in aggregations:
-            self.export_full_member_totals(directory, members_since)
+            self.export_full_member_totals(directory, as_of=today, members_since=members_since)
         if "codebase" in aggregations:
             self.export_codebase_download_statistics(
                 downloads, dest=os.path.join(directory, "codebase_download_counts.csv")
