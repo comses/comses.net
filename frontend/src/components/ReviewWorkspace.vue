@@ -115,7 +115,11 @@
       </section>
 
       <ReviewSandboxGuide
-        v-if="role === 'reviewer' && workspace.review.downloadUrl"
+        v-if="
+          role === 'reviewer' &&
+          (invitation?.canReply || invitation?.draft) &&
+          workspace.review.downloadUrl
+        "
         :review="workspace.review"
       />
     </header>
