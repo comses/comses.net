@@ -471,6 +471,11 @@ $review-width: 80rem;
   font-weight: 600;
 }
 
+// leaves room for the copy button over the prompt
+.review-sandbox-prompt {
+  padding-right: 6rem;
+}
+
 .review-roster {
   > li {
     display: grid;
