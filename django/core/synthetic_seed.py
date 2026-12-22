@@ -10,10 +10,18 @@ from zipfile import ZipFile
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.management.base import CommandError
-from django.db import connection, transaction
+from django.db import connection
 from guardian.utils import get_anonymous_user
 from library.fs import FileCategories
-from library.models import OS, Codebase, Contributor, License, ProgrammingLanguage, ReleaseLanguage
+from library.models import (
+    OS,
+    Codebase,
+    Contributor,
+    License,
+    ProgrammingLanguage,
+    ReleaseLanguage,
+    publication_transaction,
+)
 
 POLICY_VERSION = "synthetic-v1"
 PUBLIC_MODELS = 12
@@ -94,7 +102,7 @@ def add_file(api, category, name, content):
         raise CommandError("Synthetic file bytes changed during upload.")
 
 
-def release_fixture(codebase, version, license, language, second_author, data, public=True):
+def release_fixture(codebase, version, license, language, second_author, data, publish, public=True):
     release = codebase.create_release(version_number=version, share_uuid=None)
     release.license = license
     release.os = OS.PLATFORM_INDEPENDENT
@@ -110,7 +118,7 @@ def release_fixture(codebase, version, license, language, second_author, data, p
     if public:
         # Uses the real validation/archive path. The seed settings hold any queued
         # integration work in process-local memory; no consumer is ever started.
-        release.publish()
+        publish(release)
         with ZipFile(api.archivepath) as archive:
             if archive.testzip() is not None:
                 raise CommandError("Synthetic archive failed CRC verification.")
@@ -133,9 +141,13 @@ def release_fixture(codebase, version, license, language, second_author, data, p
     }
 
 
-@transaction.atomic
 def build_fixtures(large_data_mib):
     """Called only after a fresh schema was migrated; no destructive cleanup/retry."""
+    with publication_transaction() as publish:
+        return _build_fixtures(large_data_mib, publish)
+
+
+def _build_fixtures(large_data_mib, publish):
     User = get_user_model()
     anonymous = get_anonymous_user()
     if User.objects.exclude(pk=anonymous.pk).exists() or Codebase.objects.exists() or Contributor.objects.exists():
@@ -191,11 +203,12 @@ def build_fixtures(large_data_mib):
                 language,
                 second_author,
                 bytes(large) if number == 2 else data,
+                publish,
                 public=public,
             )
         )
         if number == 1:
-            releases.append(release_fixture(codebase, "1.1.0", license, language, second_author, data))
+            releases.append(release_fixture(codebase, "1.1.0", license, language, second_author, data, publish))
     if any(
         user.has_usable_password() or user.is_active or user.is_staff or user.is_superuser
         for user in User.objects.all()

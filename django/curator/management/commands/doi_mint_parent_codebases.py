@@ -1,26 +1,21 @@
 import argparse
 import logging
-from django.core.management.base import BaseCommand
-from django.conf import settings
 
-from library.models import CodebaseRelease
+from django.core.management.base import BaseCommand
 from library.doi import (
-    DataCiteApi,
     VERIFICATION_MESSAGE,
-    is_valid_doi,
+    DataCiteApi,
     get_welcome_message,
+    is_valid_doi,
 )
+from library.models import CodebaseRelease
 
 logger = logging.getLogger(__name__)
 
 
 def mint_parent_codebases(interactive=True, dry_run=True):
     """
-    Updates existing DOIs for peer reviewed CodebaseReleases and their parent Codebases.
-
-    1. Mint a conceptual parent DOI for a given release's parent codebase and assign it to the Codebase
-    2. Mint a new DOI for the release if it doesn't have already have one, if it has a legacy handle.net DOI,
-    or if its DOI doesn't match the settings-specified DataCite DOI prefix, i.e., settings.DATACITE_PREFIX
+    Mint missing concept DOIs for the parents of releases that already have a DOI.
     """
     print(get_welcome_message(dry_run))
 
@@ -70,10 +65,7 @@ def mint_parent_codebases(interactive=True, dry_run=True):
                     input("Press Enter to continue or CTRL+C to quit...")
                 continue
 
-            logger.debug("New codebase DOI: %s. Saving codebase...", codebase_doi)
-            if not dry_run:
-                codebase.doi = log.doi
-                codebase.save()
+            logger.debug("Parent codebase DOI: %s", log.doi)
         else:
             logger.debug(
                 "Parent codebase %s already has a DOI %s - Skipping...",
@@ -81,93 +73,8 @@ def mint_parent_codebases(interactive=True, dry_run=True):
                 codebase_doi,
             )
 
-        """
-        Verify release DOI itself. Update release DOIs with legacy handle.net DOIs
-        """
-        release_doi = release.doi
-
-        if settings.DATACITE_PREFIX in release_doi:
-            # update release metadata in DataCite
-            # ok = datacite_api.update_metadata_for_release(release)
-            # if not ok:
-            #     logger.error("Could not update DOI metadata for release {release.pk}, DOI: {release_doi}. Error: {message}. Skipping.")
-            #     continue
-            logger.debug(
-                "Release %s already has a valid DataCite DOI %s. Skipping...",
-                release.pk,
-                release.doi,
-            )
-            if interactive:
-                input("Press Enter to continue or CTRL+C to quit...")
-            continue
-
-        elif "2286.0" in release_doi:
-            # FIXME: there is only one release with a DOI that matches this pattern, fix it in the db and remove this unnecessary check
-            # handle legacy handle.net DOIs
-            logger.debug(
-                "Release %s has a handle.net DOI: (%s). Minting new DOI for release...",
-                release.pk,
-                release_doi,
-            )
-            # set up DataCite API request to mint new DOI
-            log, ok = datacite_api.mint_public_doi(release)
-            if not ok:
-                logger.error(
-                    "Could not mint DOI for release %s - status code: %s.",
-                    release.pk,
-                    log.http_status,
-                )
-                if interactive:
-                    input("Press Enter to continue or CTRL+C to quit...")
-                continue
-
-            logger.debug(
-                "Saving new doi %s for release %s. Previous doi: %s",
-                release_doi,
-                release.pk,
-                release.doi,
-            )
-            if not dry_run:
-                release.doi = log.doi
-                release.save()
-
-            if interactive:
-                input("Press Enter to continue or CTRL+C to quit...")
-            continue
-        else:
-            logger.debug(
-                "Release %s does not have a valid DOI: (%s). Minting new DOI for release.",
-                release.pk,
-                release_doi,
-            )
-            # no available DOI for this release mint a fresh DOI for this release
-            log, ok = datacite_api.mint_public_doi(release)
-            release_doi = log.doi
-            if not ok:
-                logger.error(
-                    "Could not mint DOI for release %s - status code: %s.",
-                    release.pk,
-                    log.http_status,
-                )
-                if interactive:
-                    input("Press Enter to continue or CTRL+C to quit...")
-                continue
-
-            logger.debug(
-                "Saving new doi %s for release %s. Previous doi: %s",
-                release_doi,
-                release.pk,
-                release.doi,
-            )
-            if not dry_run:
-                release.doi = release_doi
-                release.save()
-            continue
-
-    logger.info(
-        "Successfully fixed DOIs for existing %s peer reviewed CodebaseReleases with DOIs and their Codebases.",
-        peer_reviewed_releases.count(),
-    )
+        if not is_valid_doi(release.doi):
+            logger.warning("Release %s retains its existing identifier %s", release.pk, release.doi)
 
     """
     assert correctness
@@ -205,9 +112,7 @@ def mint_parent_codebases(interactive=True, dry_run=True):
                     release.doi,
                 )
 
-        logger.info(
-            "Success. All existing peer reviewed releases with DOIs (and their parent codebases) have valid DOIs now."
-        )
+        logger.info("Finished checking release and parent codebase DOIs.")
 
 
 class Command(BaseCommand):

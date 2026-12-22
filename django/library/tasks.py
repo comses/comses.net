@@ -1,6 +1,11 @@
-from huey.contrib.djhuey import db_task, on_commit_task
-from django.conf import settings
+import logging
+from http import HTTPStatus
 
+from django.db import transaction
+from huey.contrib.djhuey import db_task, on_commit_task
+
+from .fs import CodebaseGitRepositoryApi
+from .github_integration import GitHubApi
 from .models import (
     Codebase,
     CodebaseGitRemote,
@@ -8,10 +13,6 @@ from .models import (
     GitRefSyncState,
     ImportedReleaseSyncState,
 )
-from .github_integration import GitHubApi
-from .fs import CodebaseGitRepositoryApi
-
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -141,38 +142,21 @@ def push_all_releases_to_github(codebase_id: int, remote_id: int):
 def update_fs_release_metadata(release_id: int):
     logger.info("Starting metadata rebuild task release_id=%s", release_id)
     try:
-        release = CodebaseRelease.objects.get(id=release_id)
-    except CodebaseRelease.DoesNotExist:
-        logger.warning("Skipping metadata rebuild for missing CodebaseRelease id=%s", release_id)
-        return
-    codebase = release.codebase
-    try:
-        fs_api = release.get_fs_api()
-        fs_api.rebuild_metadata()
-        logger.info(
-            "Completed metadata rebuild task release_id=%s codebase_id=%s version=%s",
-            release_id,
-            codebase.id,
-            release.version_number,
-        )
+        with transaction.atomic():
+            release = CodebaseRelease.objects.select_for_update().filter(id=release_id).first()
+            if release is None:
+                logger.warning("Skipping metadata rebuild for missing CodebaseRelease id=%s", release_id)
+                return
+            cff_failed = release.get_fs_api().rebuild_metadata()
+            if release.is_published and getattr(release, "git_ref_sync_state", None):
+                transaction.on_commit(lambda: update_local_repo_release_branch(release_id))
     except Exception:
-        logger.exception(
-            "Metadata rebuild task failed release_id=%s codebase_id=%s version=%s",
-            release_id,
-            codebase.id,
-            release.version_number,
-        )
+        logger.exception("Metadata rebuild task failed release_id=%s", release_id)
         raise
-    # if the release is published and there is a git ref sync state for this release, update it with
-    # a new commit
-    if release.is_published and getattr(release, "git_ref_sync_state", None):
-        logger.info(
-            "Queueing release branch update after metadata rebuild release_id=%s codebase_id=%s version=%s",
-            release_id,
-            codebase.id,
-            release.version_number,
-        )
-        update_local_repo_release_branch(release_id)
+    # Retry the optional export after saving the required archive and queuing its mirror update.
+    if cff_failed:
+        raise RuntimeError(f"CITATION.cff generation failed for release {release_id}")
+    logger.info("Completed metadata rebuild task release_id=%s", release_id)
 
 
 @on_commit_task()
@@ -189,7 +173,7 @@ def sync_release_submitter_to_discourse(release_id: int):
     sync_discourse_user(release.submitter)
 
 
-@on_commit_task()
+@on_commit_task(retries=2, retry_delay=300)
 def schedule_mint_public_doi(release_id: int, dry_run: bool = False):
     """
     Mint a DOI for the given release.
@@ -202,8 +186,10 @@ def schedule_mint_public_doi(release_id: int, dry_run: bool = False):
     Returns:
         A tuple of DataCiteRegistrationLog or None and a boolean indicating whether the operation was successful
     """
-    from .models import CodebaseRelease
     from .doi import DataCiteApi
 
     release = CodebaseRelease.objects.get(id=release_id)
-    return DataCiteApi(dry_run=dry_run).mint_public_doi(release)
+    log, ok = DataCiteApi(dry_run=dry_run).mint_public_doi(release)
+    if not ok and (log.http_status in (HTTPStatus.PROCESSING, HTTPStatus.TOO_MANY_REQUESTS) or log.http_status >= 500):
+        raise RuntimeError(f"Release {release_id} DOI registration pending or unavailable: {log.message}")
+    return log, ok

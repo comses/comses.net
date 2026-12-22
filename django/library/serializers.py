@@ -435,7 +435,7 @@ class CodebaseSerializer(serializers.ModelSerializer, FeaturedImageMixin):
 
     class Meta:
         model = Codebase
-        read_only_fields = ("doi",)
+        read_only_fields = ("doi", "peer_reviewed")
         fields = (
             "absolute_url",
             "all_contributors",
@@ -624,6 +624,10 @@ class DownloadRequestSerializer(serializers.ModelSerializer):
         )
 
 
+class CodebaseReleasePublishSerializer(serializers.Serializer):
+    version_number = serializers.CharField(max_length=32, trim_whitespace=False)
+
+
 class CodebaseReleaseSerializer(serializers.ModelSerializer):
     absolute_url = serializers.URLField(
         source="get_absolute_url",
@@ -652,6 +656,13 @@ class CodebaseReleaseSerializer(serializers.ModelSerializer):
     review_status = serializers.SerializerMethodField()
     imported_release_sync_state = ImportedReleaseSyncStateSerializer(read_only=True)
 
+    def get_fields(self):
+        fields = super().get_fields()
+        if isinstance(self.instance, CodebaseRelease) and not self.instance.can_edit_originals:
+            for name in ("documentation", "submitted_package"):
+                fields[name].read_only = True
+        return fields
+
     def get_urls(self, instance):
         request_peer_review_url = instance.get_request_peer_review_url()
         review = instance.get_review()
@@ -668,7 +679,7 @@ class CodebaseReleaseSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = CodebaseRelease
-        read_only_fields = ("doi",)
+        read_only_fields = ("doi", "status", "peer_reviewed")
         fields = (
             "absolute_url",
             "status",
@@ -729,12 +740,12 @@ class CodebaseReleaseEditSerializer(CodebaseReleaseSerializer):
         return serialized.data
 
     def update(self, instance, validated_data):
-        platform_tags = TagSerializer(many=True, data=validated_data.pop("platform_tags"))
-
-        set_tags(instance, platform_tags, "platform_tags")
+        if "platform_tags" in validated_data:
+            platform_tags = TagSerializer(many=True, data=validated_data.pop("platform_tags"))
+            set_tags(instance, platform_tags, "platform_tags")
 
         # Handle programming languages
-        release_languages_data = self.initial_data.pop("release_languages", None)
+        release_languages_data = self.initial_data.get("release_languages")
         if release_languages_data is not None:
             # Clear existing programming languages
             ReleaseLanguage.objects.clear(instance)
@@ -753,9 +764,9 @@ class CodebaseReleaseEditSerializer(CodebaseReleaseSerializer):
                     version=release_language_data.get("version", ""),
                 )
 
-        raw_license = validated_data.pop("license")
-        existing_license = License.objects.get(name=raw_license["name"])
-        instance.license = existing_license
+        if "license" in validated_data:
+            raw_license = validated_data.pop("license")
+            instance.license = License.objects.get(name=raw_license["name"])
 
         return super().update(instance, validated_data)
 
@@ -771,8 +782,7 @@ class CodebaseReleaseEditSerializer(CodebaseReleaseSerializer):
         instance.contributors.clear()
         instance.codebase_contributors = release_contributors
 
-    class Meta:
-        model = CodebaseRelease
+    class Meta(CodebaseReleaseSerializer.Meta):
         fields = CodebaseReleaseSerializer.Meta.fields + ("possible_licenses",)
 
 
