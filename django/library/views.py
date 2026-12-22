@@ -22,7 +22,9 @@ from django.utils import timezone
 from django.utils.text import slugify
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.cache import never_cache
+from django.views.decorators.cache import cache_control, never_cache
+from django.views.decorators.clickjacking import xframe_options_sameorigin
+from django.views.decorators.http import require_safe
 from django.views.generic import FormView, TemplateView
 from django.views.generic.base import RedirectView
 from drf_spectacular.utils import extend_schema
@@ -142,6 +144,9 @@ from packaging.version import Version
 
 logger = logging.getLogger(__name__)
 
+# downloaded in the Dockerfile
+NETLOGO_WEB_PATH = pathlib.Path("/opt/netlogo-web.html.gz")
+
 
 def has_permission_to_create_release(request, view):
     user = request.user
@@ -196,6 +201,8 @@ def release_page_context(release, user):
     # a link to the review for anyone taking part in it, closed or not
     review = getattr(release, "review", None)
     context["review_url"] = review.get_absolute_url() if review and review_role(review, user) else None
+    if not release.is_download_restricted and release.find_netlogo_model():
+        context["netlogo_model_url"] = release.get_netlogo_model_url()
     return context
 
 
@@ -1095,6 +1102,44 @@ def build_archive_download_response(codebase_release, review_archive=False):
     return response
 
 
+def build_netlogo_model_response(codebase_release):
+    """
+    Returns the source of a release's NetLogo model so that it can be run in the browser. Follows the same access
+    rules as downloading the release.
+    """
+    check_release_download_allowed(codebase_release)
+    path = codebase_release.find_netlogo_model()
+    if path is None:
+        raise Http404("This release does not have a NetLogo model to run")
+    return Response({"path": path.name, "nlogo": path.read_text(encoding="utf-8-sig", errors="replace")})
+
+
+@require_safe
+@xframe_options_sameorigin
+@cache_control(public=True, max_age=60 * 60 * 24)
+def netlogo_web(request):
+    """
+    Serves NetLogo Web, which compiles and runs submitted (untrusted) models.
+
+    The policy's `sandbox` puts it in an origin of its own even when this URL is opened directly, so a model
+    can never act as comses.net, and `default-src 'none'` stops it from loading or fetching anything else.
+    """
+    response = HttpResponse(NETLOGO_WEB_PATH.read_bytes())
+    response["Content-Encoding"] = "gzip"
+    response["Content-Security-Policy"] = "; ".join(
+        (
+            "sandbox allow-scripts allow-modals allow-downloads",
+            "default-src 'none'",
+            "script-src 'unsafe-inline' 'unsafe-eval'",
+            "style-src 'unsafe-inline'",
+            "img-src data: blob:",
+            "font-src data:",
+            "frame-ancestors 'self'",
+        )
+    )
+    return response
+
+
 class CodebaseReleaseShareViewSet(
     HtmlActionRendererMixin, CommonViewSetMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet
 ):
@@ -1139,6 +1184,17 @@ class CodebaseReleaseShareViewSet(
             raise Http404
 
         return response
+
+    @method_decorator(never_cache)
+    @action(detail=True, methods=["get"], url_path="netlogo-model")
+    def netlogo_model(self, request, *args, **kwargs):
+        """
+        Source of this release's NetLogo model, for running it during review
+        """
+        codebase_release = self.get_object()
+        if codebase_release.live:
+            raise Http404("Cannot run a published release through its share link")
+        return build_netlogo_model_response(codebase_release)
 
 
 class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDeleteViewSet):
@@ -1425,6 +1481,17 @@ class CodebaseReleaseViewSet(HtmlActionRendererMixin, CommonViewSetMixin, NoDele
             raise Http404
 
         return response
+
+    @method_decorator(never_cache)
+    @action(detail=True, methods=["get"], url_path="netlogo-model")
+    def netlogo_model(self, request, **kwargs):
+        """
+        Source of the published NetLogo model
+        """
+        codebase_release = self.get_object()
+        if not codebase_release.live:
+            raise Http404("Cannot run an unpublished release without its share link")
+        return build_netlogo_model_response(codebase_release)
 
     @action(detail=True, methods=["get"])
     def download_preview(self, request, **kwargs):

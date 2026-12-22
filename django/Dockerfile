@@ -103,6 +103,11 @@ COPY --from=builder ${VIRTUAL_ENV} ${VIRTUAL_ENV}
 # A stable path also works for cron and commands outside the application venv.
 RUN ln -s ${VIRTUAL_ENV}/bin/borg /usr/local/bin/borg && borg --version
 
+# NetLogo Web runs submitted models in the browser.
+ADD --checksum=sha256:88ebf04d9fb86d532f8bcc95eacc3ae571633cfeb94dc124d6ce7b18c8a05a1e \
+    https://github.com/comses/netlogo-web/releases/download/2.16.3/netlogo-web-2.16.3.html /opt/netlogo-web.html
+RUN chmod 0644 /opt/netlogo-web.html && gzip -9 /opt/netlogo-web.html
+
 WORKDIR /code
 
 COPY . /code
