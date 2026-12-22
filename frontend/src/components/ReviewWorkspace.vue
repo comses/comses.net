@@ -113,6 +113,15 @@
         </ul>
         <p v-else class="small text-muted mb-0">The editor is finding reviewers.</p>
       </section>
+
+      <ReviewSandboxGuide
+        v-if="
+          role === 'reviewer' &&
+          (invitation?.canReply || invitation?.draft) &&
+          workspace.review.downloadUrl
+        "
+        :review="workspace.review"
+      />
     </header>
 
     <ReviewThread
@@ -202,6 +211,7 @@ import ReviewDecision from "@/components/ReviewDecision.vue";
 import ReviewFeedbackForm from "@/components/ReviewFeedbackForm.vue";
 import ReviewInvitations from "@/components/ReviewInvitations.vue";
 import ReviewReply from "@/components/ReviewReply.vue";
+import ReviewSandboxGuide from "@/components/ReviewSandboxGuide.vue";
 import ReviewStatusBadge from "@/components/ReviewStatusBadge.vue";
 import ReviewThread from "@/components/ReviewThread.vue";
 import {
