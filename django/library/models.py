@@ -1919,6 +1919,33 @@ class CodebaseRelease(index.Indexed, ClusterableModel):
             },
         )
 
+    def find_netlogo_model(self):
+        """
+        Returns the path to this release's NetLogo model, or None unless it has exactly one. Runs on every view of
+        a release page, so it only looks through the files of NetLogo releases, and skips get_fs_api(), which creates
+        any missing directories.
+        """
+        if not any(language.name.lower() == "netlogo" for language in self.programming_languages.all()):
+            return None
+        fs_api_class = ImportedCodebaseReleaseFsApi if self.is_imported else CodebaseReleaseFsApi
+        return fs_api_class(self).find_netlogo_model()
+
+    def get_netlogo_model_url(self):
+        """
+        Unpublished releases serve their model through the share link, the same way they are downloaded for review
+        """
+        if self.live:
+            return reverse(
+                "library:codebaserelease-netlogo-model",
+                kwargs={
+                    "identifier": self.codebase.identifier,
+                    "version_number": self.version_number,
+                },
+            )
+        if not self.share_uuid:
+            self.regenerate_share_uuid()
+        return reverse("library:codebaserelease-share-netlogo-model", kwargs={"share_uuid": self.share_uuid})
+
     def latest_downloadable_successor(self):
         eligible = CodebaseRelease.objects.downloadable(codebase_id=self.codebase_id)
         versions = eligible.order_by().values_list("pk", "version_number")

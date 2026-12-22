@@ -77,6 +77,9 @@ mimetypes.add_type("text/x-netlogo", ".nlogo")
 mimetypes.add_type("text/markdown", ".md")
 mimetypes.add_type("text/x-r-source", ".r")
 
+# models are sent to the browser in one piece, so leave out any far larger than a real one
+MAX_NETLOGO_MODEL_BYTES = 10 * 1024**2
+
 ACCEPT_ALL_REGEX = re.compile(r".*")
 
 MIMETYPE_MATCHER = {
@@ -368,7 +371,6 @@ class BaseCodebaseReleaseFsApi(ABC):
         self.identifier = codebase_release.codebase.identifier
         self.version_number = codebase_release.version_number
         self.release_id = codebase_release.id
-        self.bagit_info = codebase_release.bagit_info
         self.mimetype_mismatch_message_level = mimetype_mismatch_message_level
 
     def logfilename(self):
@@ -573,7 +575,7 @@ class BaseCodebaseReleaseFsApi(ABC):
         self.create_or_update_codemeta(force=force)
         self.create_or_update_citation_cff(force=force)
         self.create_or_update_license(force=force)
-        bag = self.get_or_create_sip_bag(self.bagit_info)
+        bag = self.get_or_create_sip_bag(self.release.bagit_info)
         self.validate_bagit(bag)
         self.build_archive(force=force)
 
@@ -624,6 +626,17 @@ class BaseCodebaseReleaseFsApi(ABC):
         in the sip storage, False otherwise
         """
         pass
+
+    def find_netlogo_model(self) -> Path | None:
+        """returns the path to the release's NetLogo model, or None unless it has exactly one"""
+        models = [
+            path
+            for path in self.sip_contents_dir.rglob("*")
+            if path.suffix.lower() in (".nlogo", ".nlogox") and path.is_file() and not path.is_symlink()
+        ]
+        if len(models) == 1 and models[0].stat().st_size <= MAX_NETLOGO_MODEL_BYTES:
+            return models[0]
+        return None
 
     def get_or_create_sip_bag(self, bagit_info=None):
         sip_dir = str(self.sip_dir)

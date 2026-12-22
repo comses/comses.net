@@ -117,6 +117,7 @@ urlpatterns = [
         views.PeerReviewInvitationRedirectView.as_view(),
         name="peer-review-feedback-edit",
     ),
+    path("netlogo-web/", views.netlogo_web, name="netlogo-web"),
     path("contributors/", views.ContributorList.as_view()),
     path("codebases/add/", views.CodebaseFormCreateView.as_view(), name="codebase-add"),
     path(

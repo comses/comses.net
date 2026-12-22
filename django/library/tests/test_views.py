@@ -1074,6 +1074,59 @@ class ReleaseDownloadRestrictionTestCase(TestCase):
         self.assertEqual(archive.read_bytes(), contents)
 
 
+class RunNetLogoModelTestCase(TestCase):
+    """Running a model exposes its source, so it has to be exactly as reachable as downloading the release"""
+
+    MODEL = "to go\nend"
+
+    def setUp(self):
+        codebase = CodebaseFactory(UserFactory().create()).create()
+        self.release = ReleaseSetup.setUpPublishableDraftRelease(codebase)
+        netlogo, _ = ProgrammingLanguage.objects.get_or_create(name="NetLogo")
+        ReleaseLanguage.objects.create(programming_language=netlogo, release=self.release)
+        self.add_model("model.nlogo")
+        self.public_url = reverse(
+            "library:codebaserelease-netlogo-model", args=[codebase.identifier, self.release.version_number]
+        )
+        self.share_url = reverse("library:codebaserelease-share-netlogo-model", args=[self.release.share_uuid])
+
+    def add_model(self, name):
+        model = io.BytesIO(self.MODEL.encode())
+        model.name = name
+        self.release.get_fs_api().add(content=model, category=FileCategories.code)
+
+    def assertRunnable(self, page_url, model_url):
+        self.assertContains(self.client.get(page_url, HTTP_ACCEPT="text/html"), f'data-model-url="{model_url}"')
+        response = self.client.get(model_url)
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertEqual(response.json(), {"path": "model.nlogo", "nlogo": self.MODEL})
+
+    def test_access_follows_the_release_through_review_publication_and_restriction(self):
+        # like the review download, anyone with the share link can run an unpublished release
+        self.assertRunnable(self.release.share_url, self.share_url)
+        self.assertEqual(self.client.get(self.public_url).status_code, 404)
+
+        self.release.publish()
+        self.assertRunnable(self.release.get_absolute_url(), self.public_url)
+        self.assertEqual(self.client.get(self.share_url).status_code, 404)
+
+        ReleaseDownloadRestriction.objects.create(release=self.release)
+        page = self.client.get(self.release.get_absolute_url(), HTTP_ACCEPT="text/html")
+        self.assertNotContains(page, self.public_url)
+        self.assertEqual(self.client.get(self.public_url).status_code, 403)
+
+    def test_not_offered_when_the_model_is_ambiguous(self):
+        self.add_model("other.nlogox")
+        self.assertNotContains(self.client.get(self.release.share_url, HTTP_ACCEPT="text/html"), self.share_url)
+        self.assertEqual(self.client.get(self.share_url).status_code, 404)
+
+    def test_runtime_is_isolated_even_when_opened_directly(self):
+        policy = self.client.get(reverse("library:netlogo-web"))["Content-Security-Policy"]
+        self.assertIn("sandbox allow-scripts", policy)
+        self.assertNotIn("allow-same-origin", policy)
+        self.assertIn("default-src 'none'", policy)
+
+
 class CodebaseSearchTestCase(TestCase):
     def setUp(self):
         user_factory = UserFactory()

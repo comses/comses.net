@@ -56,6 +56,10 @@ listed in the project's django/requirements.txt and frontend/package.json
 manifests. No attribution beyond standard license compliance is required
 for these dependencies unless otherwise noted below.
 
+NetLogo Web (https://github.com/comses/netlogo-web)
+Copyright Uri Wilensky. Licensed under the GNU General Public License, version 2
+or later.
+
 --------------------------------------------------------------------------------
 The contents of this NOTICE file are provided for informational purposes
 only and do not modify the License. See the accompanying LICENSE file for

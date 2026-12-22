@@ -1,8 +1,30 @@
 <template>
   <div>
+    <NetLogoModel
+      v-if="isModelRunning"
+      :model-url="modelUrl!"
+      :runtime-url="modelRuntimeUrl!"
+      :title="title"
+      @close="isModelRunning = false"
+    />
     <div
-      class="w-100 mb-3 d-flex justify-content-between border rounded gallery-frame"
-      :class="{ fixed }"
+      v-else-if="modelUrl"
+      class="d-flex align-items-center justify-content-between gap-3 border bg-light px-3 py-2"
+      :class="mediaItems.length ? 'rounded-top border-bottom-0' : 'rounded'"
+    >
+      <span class="text-muted">Try this model in your browser</span>
+      <button
+        class="btn btn-primary text-nowrap"
+        data-cy="run-model"
+        @click="isModelRunning = true"
+      >
+        <i class="fas fa-play me-2" aria-hidden="true"></i>Run Model
+      </button>
+    </div>
+    <div
+      v-if="!isModelRunning && mediaItems.length"
+      class="w-100 mb-3 d-flex justify-content-between border gallery-frame"
+      :class="[modelUrl ? 'rounded-bottom' : 'rounded', { fixed }]"
     >
       <button
         v-if="mediaItems.length > 1"
@@ -64,7 +86,10 @@
         <i class="fas fa-chevron-right"></i>
       </button>
     </div>
-    <div v-if="mediaItems.length > 1" class="d-flex flex-wrap justify-content-center">
+    <div
+      v-if="!isModelRunning && mediaItems.length > 1"
+      class="d-flex flex-wrap justify-content-center"
+    >
       <template v-for="(item, index) in mediaItems" :key="index">
         <img
           v-if="item.type === 'image'"
@@ -155,18 +180,23 @@
 import { ref, computed } from "vue";
 import type Modal from "bootstrap/js/dist/modal";
 import BootstrapModal from "@/components/BootstrapModal.vue";
+import NetLogoModel from "@/components/NetLogoModel.vue";
 
 export interface ImageGalleryProps {
   images: string[];
   title?: string;
   fixed?: boolean;
   videoUrl?: string;
+  modelUrl?: string;
+  modelRuntimeUrl?: string;
 }
 
 const props = withDefaults(defineProps<ImageGalleryProps>(), {
   title: "",
   fixed: true,
   videoUrl: undefined,
+  modelUrl: undefined,
+  modelRuntimeUrl: undefined,
 });
 
 type MediaItem = {
@@ -183,6 +213,7 @@ const mediaItems = computed<MediaItem[]>(() => {
 });
 
 const activeIndex = ref(0);
+const isModelRunning = ref(false);
 const activeImageModal = ref<Modal>();
 
 const activeItem = computed(() => mediaItems.value[activeIndex.value]);
