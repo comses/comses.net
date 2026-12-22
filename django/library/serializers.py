@@ -27,6 +27,7 @@ from core.serializers import (
 )
 
 from core.serializers import (
+    HideEmailFromAnonymousMixin,
     RelatedMemberProfileSerializer,
     RelatedUserSerializer,
 )
@@ -124,7 +125,7 @@ class ReleaseLanguageSerializer(serializers.ModelSerializer):
         )
 
 
-class ContributorSerializer(serializers.ModelSerializer):
+class ContributorSerializer(HideEmailFromAnonymousMixin, serializers.ModelSerializer):
     # Need an ID for Vue-Multiselect
     id = serializers.IntegerField(read_only=True)
     user = RelatedUserSerializer(required=False, allow_null=True)

@@ -114,14 +114,24 @@ class MarkdownField(serializers.CharField):
         return data
 
 
-class MemberProfileSerializer(serializers.ModelSerializer):
+class HideEmailFromAnonymousMixin:
+    """Only signed in users can see email addresses"""
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        if request and request.user.is_anonymous:
+            data["email"] = None
+        return data
+
+
+class MemberProfileSerializer(HideEmailFromAnonymousMixin, serializers.ModelSerializer):
     # User fields
     date_joined = serializers.DateTimeField(source="user.date_joined", read_only=True, format="%B %d %Y")
     family_name = serializers.CharField(source="user.last_name")
     given_name = serializers.CharField(source="user.first_name")
     username = serializers.CharField(source="user.username", read_only=True)
     user_pk = serializers.IntegerField(source="user.id", read_only=True)
-    email = serializers.SerializerMethodField()
 
     # Followers
     follower_count = serializers.ReadOnlyField(source="user.following.count")
@@ -142,13 +152,6 @@ class MemberProfileSerializer(serializers.ModelSerializer):
 
     def validate_affiliations(self, value):
         return validate_affiliations(value)
-
-    def get_email(self, instance):
-        request = self.context.get("request")
-        if request and request.user.is_anonymous:
-            return None
-        else:
-            return instance.email
 
     def get_avatar(self, instance):
         request = self.context.get("request")
@@ -256,7 +259,7 @@ class MemberProfileSerializer(serializers.ModelSerializer):
         )
 
 
-class RelatedMemberProfileSerializer(serializers.ModelSerializer):
+class RelatedMemberProfileSerializer(HideEmailFromAnonymousMixin, serializers.ModelSerializer):
     tags = TagSerializer(many=True)
     family_name = serializers.CharField(allow_blank=True, source="user.last_name")
     given_name = serializers.CharField(allow_blank=True, source="user.first_name")
