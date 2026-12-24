@@ -120,7 +120,7 @@ class HideEmailFromAnonymousMixin:
     def to_representation(self, instance):
         data = super().to_representation(instance)
         request = self.context.get("request")
-        if request and request.user.is_anonymous:
+        if not request or not request.user.is_authenticated:
             data["email"] = None
         return data
 

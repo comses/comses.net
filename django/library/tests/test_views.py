@@ -18,7 +18,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 from wagtail.models import Site
 
-from core.tests.base import UserFactory
+from core.tests.base import UserFactory, update_index
 from core.tests.permissions_base import (
     BaseViewSetTestCase,
     create_perm_str,
@@ -1072,6 +1072,21 @@ class ReleaseDownloadRestrictionTestCase(TestCase):
         self.assertEqual(CodebaseRelease.objects.filter(pk=release.pk).values().get(), original)
         self.assertEqual(archive.stat().st_mtime_ns, modified)
         self.assertEqual(archive.read_bytes(), contents)
+
+
+class ContributorSearchTestCase(TestCase):
+    def test_search_by_email_requires_login(self):
+        user = UserFactory().create()
+        contributor = ContributorFactory(user).create(email="clarinet@example.org")
+        update_index()
+        query = {"query": contributor.email}
+        response = self.client.get("/contributors/", query, HTTP_ACCEPT="application/json")
+        self.assertIn(response.status_code, (401, 403))
+        self.client.force_login(user)
+        response = self.client.get("/contributors/", query, HTTP_ACCEPT="application/json")
+        result = response.json()["results"][0]
+        self.assertEqual(result["email"], contributor.email)
+        self.assertEqual(result["user"]["memberProfile"]["email"], user.email)
 
 
 class CodebaseSearchTestCase(TestCase):
