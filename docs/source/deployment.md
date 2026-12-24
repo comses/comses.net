@@ -79,21 +79,23 @@ image:
 
 - `server` runs the environment-selected Django entry script.
 - `worker` runs the Huey consumer.
-- `scheduler` runs Ubuntu cron in the foreground. It is the only service that
-  owns application schedules; maintenance jobs run as root, as they did under
-  the previous image.
+- `scheduler` runs the application's cron jobs as root.
 
-The scheduler preserves the prior UTC times: Elasticsearch indexing at minute
-17 hourly; backup and DOI jobs at 06:25 daily; and vacuum, session cleanup, and
-ClamAV at 06:47 on Sundays. Each group runs sequentially in filename order,
-so the daily backup finishes before the DOI jobs start. Cron job output is
-available with `docker compose logs scheduler`. The backup, vacuum, and ClamAV
-scripts retain their dedicated files under `/shared/logs`.
+Cron runs Elasticsearch indexing at minute 17 of each hour, backup and DOI
+jobs daily at 06:25 UTC, and vacuum, session cleanup and ClamAV on Sundays at
+06:47 UTC. Each group runs sequentially in filename order. By default the
+daily backup finishes before the DOI jobs start.
+
+For host-scheduled backups, set `COMSES_CRON_BACKUP_ENABLED=false` in `.env`,
+regenerate the Compose configuration and recreate the scheduler. The DOI jobs
+then start independently of the host backup. Check `docker compose logs scheduler`
+for cron output. Backup, vacuum and ClamAV scripts also write dedicated logs
+under `/shared/logs`.
 
 During rollout, recreate the old `server` container before relying on the new
-`scheduler`: the old image also ran cron inside `server`. Check
-`docker compose ps` and scheduler logs to confirm the new scheduler is the sole
-owner. Recovery and E2E Compose overlays hold both `worker` and `scheduler`
+`scheduler`. The old image also ran cron inside `server`. Check
+`docker compose ps` and scheduler logs to confirm only the scheduler runs cron.
+Recovery and E2E Compose overlays hold both `worker` and `scheduler`
 inactive unless explicitly enabled.
 
 ## Redis socket readiness and recovery
