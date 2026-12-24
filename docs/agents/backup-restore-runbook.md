@@ -46,6 +46,12 @@ operator command is:
 docker compose exec -T server inv borg.backup-all
 ```
 
+For host scheduling, set `COMSES_CRON_BACKUP_ENABLED=false` in the application
+`.env`, regenerate Compose and recreate the scheduler before enabling the timer. Only the
+literal value `false` skips the cron backup. The DOI jobs then run without
+waiting for a backup. Operators can still invoke `borg.backup-all` directly.
+Stop the host timer before switching back to cron.
+
 Initialize a new local repository once before the first backup:
 
 ```bash

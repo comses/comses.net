@@ -2,6 +2,11 @@
 #
 # Run backups over the model library filesystem and db
 
+if [ "${COMSES_CRON_BACKUP_ENABLED:-true}" = false ]; then
+    echo "Skipping scheduled Borg backup (COMSES_CRON_BACKUP_ENABLED=false)"
+    exit 0
+fi
+
 LOGFILE=/shared/logs/comses-backup.log
 exec >>"$LOGFILE" 2>&1
 

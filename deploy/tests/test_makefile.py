@@ -793,12 +793,29 @@ class ComposeRuntimeContractTests(unittest.TestCase):
         self.assertEqual(recovery["worker"]["profiles"], ["recovery-disabled"])
         self.assertEqual(recovery["scheduler"]["profiles"], ["recovery-disabled"])
 
+    def test_scheduler_can_skip_only_the_cron_backup(self):
+        with (self.root / ".env").open("a", encoding="utf-8") as env_file:
+            env_file.write("COMSES_CRON_BACKUP_ENABLED=false\n")
+        services = self.render(("staging.yml",))
+        scheduler_env = services["scheduler"]["environment"]
+        self.assertEqual(scheduler_env["COMSES_CRON_BACKUP_ENABLED"], "false")
+        result = subprocess.run(
+            [str(ROOT / "django/deploy/cron.daily/backup")],
+            env=scheduler_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("Skipping scheduled Borg backup", result.stdout)
+
     def test_cron_schedule_keeps_utc_cadences(self):
         schedule = (ROOT / "django/deploy/comses.cron").read_text(
             encoding="utf-8"
         )
         self.assertEqual(self.render(("dev.yml",))["scheduler"]["environment"]["TZ"], "Etc/UTC")
         self.assertIn("TZ=Etc/UTC", schedule)
+        # Ubuntu cron rejects the entire file when MAILTO has a bare empty value.
+        self.assertIn('MAILTO=""', schedule.splitlines())
         jobs = [line for line in schedule.splitlines() if line[:1].isdigit()]
         runner = "/usr/local/bin/comses-cron-run run-parts --report"
         self.assertEqual(
