@@ -65,6 +65,12 @@ class ReleaseCodeMetaTestCase(TestCase):
         self.assertEqual(app["Content-Type"], "application/json")
         self.assertEqual(app.json()["versionNumber"], self.release.version_number)
         self.assertIn("hasChangePerm", app.json())
+        self.assertNotContains(app, self.release.submitter.email)
+        self.client.force_login(self.release.submitter)
+        signed_in = self.client.get(self.url, HTTP_ACCEPT="application/json").json()
+        self.assertEqual(signed_in["submitter"]["memberProfile"]["email"], self.release.submitter.email)
+        contributor = signed_in["releaseContributors"][0]["contributor"]
+        self.assertEqual(contributor["email"], self.release.submitter.email)
 
     def test_anonymous_draft_access(self):
         app = self.client.get(self.url, HTTP_ACCEPT="application/json")

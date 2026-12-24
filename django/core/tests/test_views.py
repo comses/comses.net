@@ -185,9 +185,21 @@ class ProfilePageRenderTestCase(TestCase):
 
     def test_list(self):
         update_index()
-        response = self.client.get(reverse("core:profile-list"))
+        url = reverse("core:profile-list")
+        response = self.client.get(url)
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response["Content-Type"].startswith("text/html"))
+
+        anonymous = self.client.get(url, {"query": self.profile.name}, HTTP_ACCEPT="application/json")
+        self.assertNotContains(anonymous, self.submitter.email)
+        self.assertIsNone(anonymous.json()["results"][0]["email"])
+        query = {"query": self.submitter.email}
+        matches = self.client.get(url, query, HTTP_ACCEPT="application/json")
+        self.assertEqual(matches.json()["results"], [])
+
+        self.client.force_authenticate(user=self.submitter)
+        matches = self.client.get(url, query, HTTP_ACCEPT="application/json")
+        self.assertEqual(matches.json()["results"][0]["email"], self.submitter.email)
 
 
 def provider_response(probability, provider="asu"):

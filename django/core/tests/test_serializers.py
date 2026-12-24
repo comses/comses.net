@@ -50,8 +50,14 @@ class MemberProfileSerializerTestCase(TestCase):
         self.user = self.user_factory.create()
         self.user.first_name = "Foo"
         self.user.last_name = "Bar"
-        self.request_factory = RequestFactory()
+        self.request = RequestFactory().get("/")
+        self.request.user = self.user
+        self.request.accepted_media_type = "application/json"
+        self.context = {"request": self.request}
         ComsesGroups.initialize()
+
+    def test_email_hidden_without_request(self):
+        self.assertIsNone(MemberProfileSerializer(self.user.member_profile).data["email"])
 
     def test_email_address_update(self):
         other_user = self.user_factory.create()
@@ -63,37 +69,32 @@ class MemberProfileSerializerTestCase(TestCase):
         email_address = EmailAddress.objects.create(user=self.user, email=self.user.email)
         email_address.set_as_primary()
 
-        # create a mock request for allauth email verification
-        request = self.request_factory.get("/")
-        request.user = self.user
         # allauth add_new_email requires session and messages middleware
         from django.contrib.sessions.middleware import SessionMiddleware
         from django.contrib.messages.middleware import MessageMiddleware
 
-        SessionMiddleware(lambda r: None).process_request(request)
-        request.session.save()
-        MessageMiddleware(lambda r: None).process_request(request)
+        SessionMiddleware(lambda r: None).process_request(self.request)
+        self.request.session.save()
+        MessageMiddleware(lambda r: None).process_request(self.request)
 
-        context = {"request": request}
-
-        data = MemberProfileSerializer(member_profile).data
+        data = MemberProfileSerializer(member_profile, context=self.context).data
 
         # no change to email address
-        serializer = MemberProfileSerializer(instance=member_profile, data=data, context=context)
+        serializer = MemberProfileSerializer(instance=member_profile, data=data, context=self.context)
         serializer.is_valid(raise_exception=True)
         serializer.save()
         self.assertEqual(EmailAddress.objects.count(), 1)
 
         # acceptable address
         data["email"] = "foo2@email.com"
-        serializer = MemberProfileSerializer(instance=member_profile, data=data, context=context)
+        serializer = MemberProfileSerializer(instance=member_profile, data=data, context=self.context)
         serializer.is_valid(raise_exception=True)
         serializer.save()
         self.assertTrue(EmailAddress.objects.filter(email=data["email"]).exists())
 
         # conflicting address
         data["email"] = other_email
-        serializer = MemberProfileSerializer(instance=member_profile, data=data, context=context)
+        serializer = MemberProfileSerializer(instance=member_profile, data=data, context=self.context)
         serializer.is_valid(raise_exception=True)
         with self.assertRaises(ValidationError):
             serializer.save()
@@ -101,7 +102,7 @@ class MemberProfileSerializerTestCase(TestCase):
     def test_save_affiliation(self):
         member_profile = self.user.member_profile
         member_profile.save()
-        member_profile_data = MemberProfileSerializer(member_profile).data
+        member_profile_data = MemberProfileSerializer(member_profile, context=self.context).data
 
         # allowed affiliations
         member_profile_data["affiliations"] = [
@@ -148,7 +149,7 @@ class MemberProfileSerializerTestCase(TestCase):
 
         membership_profile.affiliations = [{"name": "Foo Institute", "url": "http://foo.org"}]
         membership_profile.save()
-        membership_profile_data = MemberProfileSerializer(membership_profile).data
+        membership_profile_data = MemberProfileSerializer(membership_profile, context=self.context).data
 
         # Make user a full down member
         membership_profile_data["full_member"] = True

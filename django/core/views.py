@@ -352,7 +352,10 @@ class MemberProfileFilter(filters.BaseFilterBackend):
             return queryset
         query_params = request.query_params
         tags = query_params.getlist("tags")
-        return get_search_queryset(query_params, queryset.exclude_spam(), tags=tags)
+        fields = None
+        if not request.user.is_authenticated:
+            fields = ["affiliations_string", "bio", "degrees", "name", "research_interests"]
+        return get_search_queryset(query_params, queryset.exclude_spam(), tags=tags, fields=fields)
 
 
 class MemberProfileViewSet(SpamCatcherViewSetMixin, HtmlActionRendererMixin, CommonViewSetMixin, HtmlNoDeleteViewSet):
