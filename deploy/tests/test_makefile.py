@@ -799,6 +799,8 @@ class ComposeRuntimeContractTests(unittest.TestCase):
         )
         self.assertEqual(self.render(("dev.yml",))["scheduler"]["environment"]["TZ"], "Etc/UTC")
         self.assertIn("TZ=Etc/UTC", schedule)
+        # Ubuntu cron rejects the entire file when MAILTO has a bare empty value.
+        self.assertIn('MAILTO=""', schedule.splitlines())
         jobs = [line for line in schedule.splitlines() if line[:1].isdigit()]
         runner = "/usr/local/bin/comses-cron-run run-parts --report"
         self.assertEqual(
