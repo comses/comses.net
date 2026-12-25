@@ -33,6 +33,24 @@ docker compose logs [server|worker|scheduler|vite|...] # service logs
 docker compose exec vite npm run tls # vue tests, lint, prettier
 ```
 
+## Quarterly Digest Statistics
+
+The scheduler checks at 06:25 UTC each day and saves the latest completed
+Digest issue window once under `/shared/statistics/digest/YYYY-QN.csv`. Issues
+close at the end of March 15, June 15, September 15, and December 15 UTC.
+Each window begins on the 16th after the previous issue and includes its
+closing day. For example, `2026-Q4.csv` covers September 16 through December 15
+UTC, inclusive, and is first generated on December 16.
+
+The file includes download requests for published releases during the issue
+window and from January 1 of the issue year through its closing day. It also
+includes current full members and how many of them created their accounts during
+the issue window. Membership counts are taken when the report runs.
+
+```bash
+docker compose exec scheduler ./manage.py digest_statistics
+```
+
 ## Backup And Restore Workflow (Borg)
 
 For a fresh installation, rebuild or recovery drill, use the application-owned

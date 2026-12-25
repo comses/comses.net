@@ -9,11 +9,10 @@ import re
 from string import Template
 import uuid
 import semver
-from datetime import timedelta
 from packaging.version import Version
 from abc import ABC
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import UTC, date, timedelta
 
 from allauth.socialaccount.models import SocialAccount
 from django.conf import settings
@@ -23,6 +22,7 @@ from django.core.files.images import ImageFile
 from django.core.files.storage import FileSystemStorage
 from django.db import IntegrityError, models, transaction
 from django.db.models import Prefetch, Q, Count
+from django.db.models.functions import ExtractYear
 from django.utils.functional import cached_property
 from django.urls import reverse
 from django.utils import timezone
@@ -407,7 +407,28 @@ class SemanticVersion:
         }
 
 
+class CodebaseReleaseDownloadQuerySet(models.QuerySet):
+    def for_published_releases(self):
+        return self.filter(release__in=CodebaseRelease.objects.public())
+
+    def recorded_between(self, start, end):
+        """Filter by inclusive download timestamps."""
+        return self.filter(date_created__range=(start, end))
+
+    def counts_by(self, field):
+        return self.values(field).annotate(count=Count("*")).order_by("-count", field)
+
+    def counts_by_year(self):
+        return (
+            self.values(year=ExtractYear("date_created", tzinfo=UTC))
+            .annotate(total=Count("*"))
+            .order_by("year")
+        )
+
+
 class CodebaseReleaseDownload(models.Model):
+    objects = CodebaseReleaseDownloadQuerySet.as_manager()
+
     class Reason(models.TextChoices):
         RESEARCH = "research", _("Research")
         EDUCATION = "education", _("Education")
